@@ -619,7 +619,7 @@ fun SongInfoBottomSheet(
                                         ) {
                                             SongInfoSegmentedListItem(
                                                 headline = "一键补齐信息",
-                                                supporting = if (fillBusy) "正在查找" else "文件里没有就写入，已有会问要不要覆盖",
+                                                supporting = if (fillBusy) "正在查找" else "写入歌名、歌手、专辑和封面",
                                                 icon = Icons.Rounded.Edit,
                                                 iconDescription = "一键补齐信息",
                                                 shape = infoSegmentItemShape,
@@ -870,7 +870,7 @@ fun SongInfoBottomSheet(
         }
         is SongInfoBottomSheetViewModel.FillUi.ConfirmOverwrite -> {
             val prompt = when (ui.part) {
-                GdStudioLibrary.FillPart.INFO -> "这首歌的文件里已经有歌名、歌手或专辑。要覆盖成你选的这一首吗？"
+                GdStudioLibrary.FillPart.INFO -> "这首歌的文件里已经有歌名、歌手、专辑或封面。要覆盖成你选的这一首吗？"
                 GdStudioLibrary.FillPart.COVER -> "这首歌已经有封面。要覆盖吗？"
                 GdStudioLibrary.FillPart.LYRICS -> "这首歌已经有歌词。要覆盖吗？"
             }

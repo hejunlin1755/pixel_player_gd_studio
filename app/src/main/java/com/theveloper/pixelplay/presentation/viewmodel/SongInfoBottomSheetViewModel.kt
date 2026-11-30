@@ -81,20 +81,27 @@ class SongInfoBottomSheetViewModel @Inject constructor(
         viewModelScope.launch {
             _fillUi.value = FillUi.Searching
             val options = runCatching { gdStudioMatcher.topMatches(song) }.getOrDefault(emptyList())
-            _fillUi.value = if (options.isEmpty()) FillUi.NotFound(part) else FillUi.Choose(part, options)
+            val perfect = options.filter { it.score == 100 }
+            when {
+                options.isEmpty() -> _fillUi.value = FillUi.NotFound(part)
+                perfect.size == 1 -> useMatch(song, part, perfect.first())
+                else -> _fillUi.value = FillUi.Choose(part, options)
+            }
         }
     }
 
     fun applyFill(song: Song, option: ScoredTrack) {
         val part = (_fillUi.value as? FillUi.Choose)?.part ?: return
-        viewModelScope.launch {
-            _fillUi.value = FillUi.Applying
-            val exists = runCatching { gdStudioLibrary.hasStored(song, part) }.getOrDefault(false)
-            if (exists) {
-                _fillUi.value = FillUi.ConfirmOverwrite(part, option)
-            } else {
-                commitFill(song, option, part)
-            }
+        viewModelScope.launch { useMatch(song, part, option) }
+    }
+
+    private suspend fun useMatch(song: Song, part: GdStudioLibrary.FillPart, option: ScoredTrack) {
+        _fillUi.value = FillUi.Applying
+        val exists = runCatching { gdStudioLibrary.hasStored(song, part) }.getOrDefault(false)
+        if (exists) {
+            _fillUi.value = FillUi.ConfirmOverwrite(part, option)
+        } else {
+            commitFill(song, option, part)
         }
     }
 

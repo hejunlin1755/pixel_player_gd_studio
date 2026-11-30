@@ -77,7 +77,7 @@ class GdStudioLibrary @Inject constructor(
         when (part) {
             FillPart.INFO -> {
                 val tags = readTagMap(song)
-                listOf("TITLE", "ARTIST", "ALBUMARTIST", "ALBUM").any { !blankMeta(tags[it]) }
+                listOf("TITLE", "ARTIST", "ALBUMARTIST", "ALBUM").any { !blankMeta(tags[it]) } || coverOnFile(song)
             }
             FillPart.COVER -> coverOnFile(song)
             FillPart.LYRICS -> lyricsOnFile(song)
@@ -449,8 +449,17 @@ class GdStudioLibrary @Inject constructor(
         val artist = track.artists.joinToString(", ").trim().ifBlank { song.displayArtist }
         val album = track.album.trim().ifBlank { song.album }
         val songId = song.id.toLongOrNull() ?: return "这首歌还不能补信息"
-        val target = writableAudio(song)
-        val wrote = target?.let { writeTags(it, title, artist, album, null, null, force = true) } == true
+        val cover = if (track.picId.isBlank()) {
+            null
+        } else {
+            fetchCover(songId, track.source, track.picId, null, force = true)
+        }
+        val kept = cover?.let { keepCover(songId, it) ?: it }
+        val audio = localAudioFile(song)
+        val target = audio ?: writableAudio(song)
+        val wrote = target?.let { writeTags(it, title, artist, album, null, kept, force = true) } == true
+        val wroteCover = kept != null && (wrote || audio?.let { publishCover(it, kept) } == true)
+        if (kept != null) musicDao.updateSongAlbumArt(songId, Uri.fromFile(kept).toString())
         contentUriOf(song)?.let { writeColumns(it, title, artist, album) }
         val artistChanged = artist != song.displayArtist
         val artistId = if (artistChanged) stableId("artist:$artist") else song.artistId
@@ -482,7 +491,12 @@ class GdStudioLibrary @Inject constructor(
                 discNumber = song.discNumber
             )
         }
-        return if (wrote) "已写入这首歌" else "没有权限修改这首歌的文件"
+        return when {
+            wrote && wroteCover -> "已写入信息和封面"
+            wrote -> "已写入信息，没有拿到封面"
+            wroteCover -> "封面已写入，歌曲信息没有权限修改"
+            else -> "没有权限修改这首歌的文件"
+        }
     }
 
     private suspend fun fillCover(song: Song, track: Track): String {
