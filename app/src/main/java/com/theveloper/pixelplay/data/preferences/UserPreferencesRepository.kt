@@ -212,6 +212,7 @@ class UserPreferencesRepository @Inject constructor(
         val ALBUM_ART_QUALITY = stringPreferencesKey("album_art_quality")
         val GD_CACHE_QUALITY = stringPreferencesKey("gd_cache_quality")
         val GD_ROUTE_MODE = stringPreferencesKey("gd_route_mode")
+        val IGNORED_UPDATE_VERSION_CODE = intPreferencesKey("ignored_update_version_code")
         val ALBUM_ART_CACHE_LIMIT_MB = intPreferencesKey("album_art_cache_limit_mb")
         val TAP_BACKGROUND_CLOSES_PLAYER = booleanPreferencesKey("tap_background_closes_player")
         val HAPTICS_ENABLED = booleanPreferencesKey("haptics_enabled")
@@ -1225,6 +1226,14 @@ suspend fun markDirectoryRulesVersionApplied(version: Int) {
     suspend fun setGdRouteMode(mode: String) {
         if (mode !in GD_ROUTE_MODES) return
         dataStore.edit { it[PreferencesKeys.GD_ROUTE_MODE] = mode }
+    }
+
+    suspend fun ignoredUpdateVersionCode(): Int {
+        return dataStore.data.first()[PreferencesKeys.IGNORED_UPDATE_VERSION_CODE] ?: 0
+    }
+
+    suspend fun setIgnoredUpdateVersionCode(versionCode: Int) {
+        dataStore.edit { it[PreferencesKeys.IGNORED_UPDATE_VERSION_CODE] = versionCode }
     }
 
     val albumArtCacheLimitMbFlow: Flow<Int> =

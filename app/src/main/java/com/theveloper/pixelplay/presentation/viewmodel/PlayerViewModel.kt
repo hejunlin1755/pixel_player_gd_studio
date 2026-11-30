@@ -726,17 +726,8 @@ class PlayerViewModel @Inject constructor(
         queueName: String = "Liked Songs",
         isVoluntaryPlay: Boolean = true
     ) {
-        if (song.contentUriString.startsWith("gdstudio:") && !isGdCached(song)) {
-            viewModelScope.launch {
-                _toastEvents.emit("正在缓存")
-                val ready = try {
-                    gdStudioLibrary.ensureCached(song)
-                } catch (error: kotlinx.coroutines.CancellationException) {
-                    throw error
-                } catch (error: Exception) {
-                    _toastEvents.emit(error.message ?: "缓存失败")
-                    return@launch
-                }
+        if (song.contentUriString.startsWith("gdstudio:")) {
+            playResolvedGdSong(song) { ready ->
                 playbackDispatchStateHolder.showAndPlaySongFromFavorites(ready, queueName, isVoluntaryPlay)
             }
             return
@@ -2046,17 +2037,8 @@ class PlayerViewModel @Inject constructor(
         playlistId: String? = null,
         indexInQueue: Int? = null
     ) {
-        if (song.contentUriString.startsWith("gdstudio:") && !isGdCached(song)) {
-            viewModelScope.launch {
-                _toastEvents.emit("正在缓存")
-                val ready = try {
-                    gdStudioLibrary.ensureCached(song)
-                } catch (error: kotlinx.coroutines.CancellationException) {
-                    throw error
-                } catch (error: Exception) {
-                    _toastEvents.emit(error.message ?: "缓存失败")
-                    return@launch
-                }
+        if (song.contentUriString.startsWith("gdstudio:")) {
+            playResolvedGdSong(song) { ready ->
                 val queue = contextSongs.map { queued ->
                     if (queued.id == song.id || queued.contentUriString == song.contentUriString) ready else queued
                 }
@@ -2071,7 +2053,7 @@ class PlayerViewModel @Inject constructor(
         )
     }
 
-    fun showAndPlaySong(song: Song) = playbackDispatchStateHolder.showAndPlaySong(song)
+    fun showAndPlaySong(song: Song) = showAndPlaySong(song, listOf(song), "Library")
 
     fun playAlbum(album: Album) =
         queueStateHolder.playAlbum(album, playbackSourceCallbacks())
@@ -2252,16 +2234,32 @@ class PlayerViewModel @Inject constructor(
 
     // rebuildPlayerQueue functionality moved to PlaybackStateHolder (simplified)
     fun playSongs(songsToPlay: List<Song>, startSong: Song, queueName: String = "None", playlistId: String? = null) {
-        if (startSong.contentUriString.startsWith("gdstudio:") && !isGdCached(startSong)) {
-            showAndPlaySong(startSong, songsToPlay, queueName, playlistId = playlistId)
+        if (startSong.contentUriString.startsWith("gdstudio:")) {
+            playResolvedGdSong(startSong) { ready ->
+                val queue = songsToPlay.map { queued ->
+                    if (queued.id == startSong.id || queued.contentUriString == startSong.contentUriString) ready else queued
+                }
+                playbackDispatchStateHolder.playSongs(queue, ready, queueName, playlistId)
+            }
             return
         }
         playbackDispatchStateHolder.playSongs(songsToPlay, startSong, queueName, playlistId)
     }
 
-    private fun isGdCached(song: Song): Boolean {
-        val path = song.path
-        return path.isNotBlank() && java.io.File(path).let { it.isFile && it.length() > 0L }
+    private fun playResolvedGdSong(song: Song, play: (Song) -> Unit) {
+        viewModelScope.launch {
+            val alreadyLocal = gdStudioLibrary.findPlayable(song) != null
+            if (!alreadyLocal) _toastEvents.emit("正在缓存")
+            val ready = try {
+                gdStudioLibrary.ensureCached(song)
+            } catch (error: kotlinx.coroutines.CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                _toastEvents.emit(error.message ?: "缓存失败")
+                return@launch
+            }
+            play(ready)
+        }
     }
 
     fun downloadCurrentSong(quality: String) {

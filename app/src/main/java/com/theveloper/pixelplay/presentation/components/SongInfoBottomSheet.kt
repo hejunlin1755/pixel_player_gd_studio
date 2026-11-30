@@ -55,7 +55,9 @@ import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
@@ -91,6 +93,7 @@ import racra.compose.smooth_corner_rect_library.AbsoluteSmoothCornerShape
 import androidx.core.net.toUri
 import androidx.hilt.lifecycle.viewmodel.compose.hiltViewModel
 import com.theveloper.pixelplay.data.ai.SongMetadata
+import com.theveloper.pixelplay.data.gdstudio.GdStudioLibrary
 import com.theveloper.pixelplay.data.media.CoverArtUpdate
 import com.theveloper.pixelplay.ui.theme.MontserratFamily
 import com.theveloper.pixelplay.presentation.viewmodel.SongInfoBottomSheetViewModel
@@ -151,6 +154,14 @@ fun SongInfoBottomSheet(
     songInfoViewModel: SongInfoBottomSheetViewModel = hiltViewModel()
 ) {
     val context = LocalContext.current
+    val fillUi by songInfoViewModel.fillUi.collectAsStateWithLifecycle()
+    val fillBusy = fillUi is SongInfoBottomSheetViewModel.FillUi.Searching ||
+        fillUi is SongInfoBottomSheetViewModel.FillUi.Applying
+    LaunchedEffect(songInfoViewModel) {
+        songInfoViewModel.fillMessage.collect { message ->
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+        }
+    }
     val ringtonePermissionMissingMsg = stringResource(R.string.song_info_ringtone_permission_missing)
     val ringtoneFailedFormat = stringResource(R.string.song_info_ringtone_failed)
     val shareChooserTitle = stringResource(R.string.song_info_share_chooser_title)
@@ -607,6 +618,43 @@ fun SongInfoBottomSheet(
                                             verticalArrangement = Arrangement.spacedBy(4.dp)
                                         ) {
                                             SongInfoSegmentedListItem(
+                                                headline = "一键补齐信息",
+                                                supporting = if (fillBusy) "正在查找" else "文件里没有就写入，已有会问要不要覆盖",
+                                                icon = Icons.Rounded.Edit,
+                                                iconDescription = "一键补齐信息",
+                                                shape = infoSegmentItemShape,
+                                                onClick = if (fillBusy) null else {
+                                                    { songInfoViewModel.searchFill(song, GdStudioLibrary.FillPart.INFO) }
+                                                }
+                                            )
+                                            SongInfoSegmentedListItem(
+                                                headline = "一键补齐封面",
+                                                supporting = if (fillBusy) "正在查找" else "下载封面并写入，已有会问要不要覆盖",
+                                                icon = Icons.Rounded.Image,
+                                                iconDescription = "一键补齐封面",
+                                                shape = infoSegmentItemShape,
+                                                onClick = if (fillBusy) null else {
+                                                    { songInfoViewModel.searchFill(song, GdStudioLibrary.FillPart.COVER) }
+                                                }
+                                            )
+                                            SongInfoSegmentedListItem(
+                                                headline = "一键补齐歌词",
+                                                supporting = if (fillBusy) "正在查找" else "下载歌词并写入，已有会问要不要覆盖",
+                                                icon = Icons.Rounded.Subtitles,
+                                                iconDescription = "一键补齐歌词",
+                                                shape = infoSegmentItemShape,
+                                                onClick = if (fillBusy) null else {
+                                                    { songInfoViewModel.searchFill(song, GdStudioLibrary.FillPart.LYRICS) }
+                                                }
+                                            )
+                                        }
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(infoSegmentContainerShape),
+                                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            SongInfoSegmentedListItem(
                                                 headline = stringResource(R.string.song_info_duration_label),
                                                 supporting = formatDuration(song.duration),
                                                 icon = Icons.Rounded.Schedule,
@@ -796,6 +844,90 @@ fun SongInfoBottomSheet(
                 toneConfirmationTarget = target
             }
         )
+    }
+
+    when (val ui = fillUi) {
+        SongInfoBottomSheetViewModel.FillUi.Searching,
+        SongInfoBottomSheetViewModel.FillUi.Applying -> {
+            AlertDialog(
+                onDismissRequest = {},
+                confirmButton = {},
+                title = {
+                    Text(if (ui is SongInfoBottomSheetViewModel.FillUi.Applying) "正在补齐" else "正在查找")
+                },
+                text = { CircularProgressIndicator() }
+            )
+        }
+        is SongInfoBottomSheetViewModel.FillUi.NotFound -> {
+            AlertDialog(
+                onDismissRequest = songInfoViewModel::dismissFill,
+                confirmButton = {
+                    TextButton(onClick = songInfoViewModel::dismissFill) { Text("知道了") }
+                },
+                title = { Text("未找到") },
+                text = { Text("没有足够接近的歌曲") }
+            )
+        }
+        is SongInfoBottomSheetViewModel.FillUi.ConfirmOverwrite -> {
+            val prompt = when (ui.part) {
+                GdStudioLibrary.FillPart.INFO -> "这首歌的文件里已经有歌名、歌手或专辑。要覆盖成你选的这一首吗？"
+                GdStudioLibrary.FillPart.COVER -> "这首歌已经有封面。要覆盖吗？"
+                GdStudioLibrary.FillPart.LYRICS -> "这首歌已经有歌词。要覆盖吗？"
+            }
+            AlertDialog(
+                onDismissRequest = songInfoViewModel::dismissFill,
+                confirmButton = {
+                    TextButton(onClick = { songInfoViewModel.confirmOverwrite(song) }) { Text("覆盖") }
+                },
+                dismissButton = {
+                    TextButton(onClick = songInfoViewModel::dismissFill) { Text("取消") }
+                },
+                title = { Text("要覆盖吗") },
+                text = { Text(prompt) }
+            )
+        }
+        is SongInfoBottomSheetViewModel.FillUi.Choose -> {
+            AlertDialog(
+                onDismissRequest = songInfoViewModel::dismissFill,
+                confirmButton = {
+                    TextButton(onClick = songInfoViewModel::dismissFill) { Text("取消") }
+                },
+                title = { Text("选择要补的歌曲") },
+                text = {
+                    Column(
+                        modifier = Modifier
+                            .heightIn(max = 360.dp)
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        ui.options.forEach { option ->
+                            val artist = option.track.artists.joinToString("，").ifBlank { "未知歌手" }
+                            val album = option.track.album.ifBlank { "未知专辑" }
+                            TextButton(
+                                onClick = { songInfoViewModel.applyFill(song, option) },
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Column(modifier = Modifier.fillMaxWidth()) {
+                                    Text(
+                                        option.track.name,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        "$artist · $album",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text("${option.score}分", style = MaterialTheme.typography.labelMedium)
+                                }
+                            }
+                        }
+                    }
+                }
+            )
+        }
+        else -> Unit
     }
 
     toneConfirmationTarget?.let { target ->

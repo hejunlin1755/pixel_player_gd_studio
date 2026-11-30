@@ -183,6 +183,16 @@ class MusicService : MediaLibraryService() {
     private var mediaSession: MediaLibrarySession? = null
     private val controllerLastBrowsedParent = mutableMapOf<String, String>()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val recoveredGdPlayback = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+
+    private fun showPlaybackError(currentMediaItem: MediaItem?, error: PlaybackException) {
+        val trackTitle = currentMediaItem?.mediaMetadata?.title?.toString()
+            ?: currentMediaItem?.mediaId
+            ?: getString(R.string.common_unknown_track)
+        val errorMessage = error.localizedMessage ?: error.message ?: "Unknown error"
+        val toastMessage = getString(R.string.player_playback_error, "$trackTitle ($errorMessage)")
+        android.widget.Toast.makeText(this, toastMessage, android.widget.Toast.LENGTH_LONG).show()
+    }
     private var keepPlayingInBackground = true
     private var isManualShuffleEnabled = false
     private var persistentShuffleEnabled = false
@@ -1419,15 +1429,39 @@ class MusicService : MediaLibraryService() {
 
         override fun onPlayerError(error: PlaybackException) {
             Timber.tag(TAG).e(error, "Error en el reproductor: ")
-            serviceScope.launch {
-                val currentMediaItem = mediaSession?.player?.currentMediaItem
-                val trackTitle = currentMediaItem?.mediaMetadata?.title?.toString()
-                    ?: currentMediaItem?.mediaId
-                    ?: getString(R.string.common_unknown_track)
-                val errorMessage = error.localizedMessage ?: error.message ?: "Unknown error"
-                val toastMessage = getString(R.string.player_playback_error, "$trackTitle ($errorMessage)")
-                android.widget.Toast.makeText(this@MusicService, toastMessage, android.widget.Toast.LENGTH_LONG).show()
+            val player = mediaSession?.player
+            if (player == null) {
+                serviceScope.launch { showPlaybackError(null, error) }
+                return
             }
+            val currentMediaItem = player.currentMediaItem
+            val originalUri = currentMediaItem?.mediaMetadata?.extras
+                ?.getString(MediaItemBuilder.EXTERNAL_EXTRA_CONTENT_URI)
+            val mediaId = currentMediaItem?.mediaId
+            if (
+                originalUri?.startsWith("gdstudio:") == true &&
+                mediaId != null &&
+                recoveredGdPlayback.add(mediaId)
+            ) {
+                val position = player.currentPosition.coerceAtLeast(0L)
+                serviceScope.launch {
+                    val fileUri = runCatching { engine.recoverGdStudio(originalUri) }.getOrNull()
+                    val scheme = fileUri?.scheme
+                    if (fileUri != null && (scheme == "file" || scheme == "content") && currentMediaItem != null) {
+                        val rebuilt = currentMediaItem.buildUpon().setUri(fileUri).build()
+                        withContext(Dispatchers.Main) {
+                            player.setMediaItem(rebuilt, position)
+                            player.prepare()
+                            player.play()
+                        }
+                        return@launch
+                    }
+                    recoveredGdPlayback.remove(mediaId)
+                    showPlaybackError(currentMediaItem, error)
+                }
+                return
+            }
+            serviceScope.launch { showPlaybackError(currentMediaItem, error) }
         }
     }
 

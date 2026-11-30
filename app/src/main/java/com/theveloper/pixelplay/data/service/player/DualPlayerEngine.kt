@@ -220,7 +220,7 @@ class DualPlayerEngine @Inject constructor(
     private val navidromeStreamProxy: NavidromeStreamProxy,
     private val jellyfinStreamProxy: com.theveloper.pixelplay.data.jellyfin.JellyfinStreamProxy,
     private val gdriveStreamProxy: com.theveloper.pixelplay.data.gdrive.GDriveStreamProxy,
-    private val gdStudioRepository: com.theveloper.pixelplay.data.gdstudio.GdStudioRepository,
+    private val gdStudioLibrary: com.theveloper.pixelplay.data.gdstudio.GdStudioLibrary,
     private val telegramCacheManager: com.theveloper.pixelplay.data.telegram.TelegramCacheManager,
     private val connectivityStateHolder: com.theveloper.pixelplay.presentation.viewmodel.ConnectivityStateHolder
 ) {
@@ -1210,7 +1210,7 @@ class DualPlayerEngine @Inject constructor(
         }
 
         if (resolved != null) {
-            if (uri.scheme != "gdstudio") {
+            if (uri.scheme != "gdstudio" || resolved.scheme == "file" || resolved.scheme == "content") {
                 resolvedUriCache.put(uriString, resolved)
             }
             return@withContext resolved
@@ -1274,9 +1274,13 @@ class DualPlayerEngine @Inject constructor(
     }
 
     private suspend fun resolveGdStudioUriAsync(uriString: String): Uri? {
-        val ref = com.theveloper.pixelplay.data.gdstudio.GdStudioApi.parseTrackUri(uriString) ?: return null
-        val streamUrl = gdStudioRepository.streamUrl(ref.source, ref.trackId, ref.br) ?: return null
-        return streamUrl.toUri()
+        return gdStudioLibrary.fileForPlayback(uriString)
+    }
+
+    suspend fun recoverGdStudio(uriString: String): Uri? {
+        gdStudioLibrary.discardCachedAudio(uriString)
+        resolvedUriCache.remove(uriString)
+        return resolveCloudUri(uriString.toUri())
     }
 
     suspend fun resolveMediaItem(mediaItem: MediaItem): MediaItem {

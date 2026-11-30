@@ -414,7 +414,13 @@ class PlaybackDispatchStateHolder @Inject constructor(
             null
         }
 
-        if (controller != null && reusableTargetIndex != null) {
+        val queuedItemIsLocal = reusableTargetIndex?.let { index ->
+            val scheme = runCatching {
+                controller?.getMediaItemAt(index)?.localConfiguration?.uri?.scheme
+            }.getOrNull()
+            scheme == "file" || scheme == "content"
+        } == true
+        if (controller != null && reusableTargetIndex != null && queuedItemIsLocal && controller.playerError == null) {
             cancelPendingDirectPlaybackBuild()
             playLoadedControllerItem(controller, reusableTargetIndex)
             if (isVoluntaryPlay) {
@@ -916,7 +922,8 @@ class PlaybackDispatchStateHolder @Inject constructor(
             scheme != "qqmusic" &&
             scheme != "navidrome" &&
             scheme != "jellyfin" &&
-            scheme != "gdrive"
+            scheme != "gdrive" &&
+            scheme != "gdstudio"
         ) {
             return mediaItem
         }

@@ -1,8 +1,6 @@
 package com.theveloper.pixelplay
 
 import com.theveloper.pixelplay.presentation.navigation.navigateSafely
-import java.util.Locale
-import android.content.res.Configuration
 // import androidx.compose.ui.platform.LocalView // No longer needed for this
 // import androidx.core.view.WindowInsetsCompat // No longer needed for this
 import android.Manifest
@@ -187,6 +185,8 @@ class MainActivity : ComponentActivity() {
     lateinit var themePreferencesRepository: ThemePreferencesRepository
     @Inject
     lateinit var syncManager: SyncManager
+    @Inject
+    lateinit var githubReleaseChecker: com.theveloper.pixelplay.data.update.GithubReleaseChecker
     // For handling shortcut navigation - using StateFlow so composables can observe changes
     private val _pendingPlaylistNavigation = kotlinx.coroutines.flow.MutableStateFlow<String?>(null)
     private val _pendingShuffleAll = kotlinx.coroutines.flow.MutableStateFlow(false)
@@ -202,11 +202,6 @@ class MainActivity : ComponentActivity() {
 
     @OptIn(ExperimentalPermissionsApi::class)
     override fun onCreate(savedInstanceState: Bundle?) {
-        val locale = Locale.CHINA
-        Locale.setDefault(locale)
-        val config = Configuration()
-        config.locale = locale
-        resources.updateConfiguration(config, resources.displayMetrics)
         LogUtils.d(this, "onCreate")
         val splashScreen = installSplashScreen()
         enableEdgeToEdge(
@@ -245,6 +240,8 @@ class MainActivity : ComponentActivity() {
                 playerViewModel.prepareBenchmarkPlayerFromLibrary()
             }
         }
+
+        githubReleaseChecker.watch(lifecycleScope)
 
         setContent {
             val systemDarkTheme = isSystemInDarkTheme()
@@ -356,6 +353,16 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                     GdStudioChallengeHost()
+                    val updateOffer by githubReleaseChecker.offer.collectAsStateWithLifecycle()
+                    updateOffer?.let { offer ->
+                        com.theveloper.pixelplay.presentation.components.AppUpdateDialog(
+                            offer = offer,
+                            checker = githubReleaseChecker,
+                            onDismiss = { dontAskAgain ->
+                                githubReleaseChecker.dismiss(offer, dontAskAgain)
+                            }
+                        )
+                    }
                 }
             }
         }

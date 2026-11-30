@@ -590,6 +590,7 @@ fun HomeScreen(
             onSearch = { query ->
                 showIdentify = false
                 playerViewModel.updateSearchQuery(query)
+                playerViewModel.onSearchQuerySubmitted(query)
                 navController.navigateToTopLevelSafely(Screen.Search.route)
                 scope.launch {
                     delay(220)

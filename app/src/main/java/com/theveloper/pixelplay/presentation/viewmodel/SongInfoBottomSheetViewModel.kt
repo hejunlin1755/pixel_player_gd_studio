@@ -14,6 +14,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.theveloper.pixelplay.R
 import com.theveloper.pixelplay.data.database.MusicDao
+import com.theveloper.pixelplay.data.gdstudio.GdStudioLibrary
+import com.theveloper.pixelplay.data.gdstudio.GdStudioMatcher
+import com.theveloper.pixelplay.data.gdstudio.ScoredTrack
 import com.theveloper.pixelplay.data.database.toArtist
 import com.theveloper.pixelplay.data.model.Artist
 import com.theveloper.pixelplay.data.model.Song
@@ -28,9 +31,11 @@ import dagger.hilt.android.lifecycle.HiltViewModel
 import java.io.File
 import javax.inject.Inject
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -47,8 +52,69 @@ class SongInfoBottomSheetViewModel @Inject constructor(
     private val wearPhoneTransferSender: WearPhoneTransferSender,
     private val transferStateStore: PhoneWatchTransferStateStore,
     private val musicDao: MusicDao,
+    private val gdStudioMatcher: GdStudioMatcher,
+    private val gdStudioLibrary: GdStudioLibrary,
     @ApplicationContext private val appContext: Context,
 ) : ViewModel() {
+
+    sealed interface FillUi {
+        data object Idle : FillUi
+        data object Searching : FillUi
+        data class NotFound(val part: GdStudioLibrary.FillPart) : FillUi
+        data class Choose(val part: GdStudioLibrary.FillPart, val options: List<ScoredTrack>) : FillUi
+        data class ConfirmOverwrite(val part: GdStudioLibrary.FillPart, val option: ScoredTrack) : FillUi
+        data object Applying : FillUi
+    }
+
+    private val _fillUi = MutableStateFlow<FillUi>(FillUi.Idle)
+    val fillUi: StateFlow<FillUi> = _fillUi.asStateFlow()
+    private val _fillMessage = MutableSharedFlow<String>(extraBufferCapacity = 1)
+    val fillMessage = _fillMessage.asSharedFlow()
+
+    fun dismissFill() {
+        if (_fillUi.value is FillUi.Applying) return
+        _fillUi.value = FillUi.Idle
+    }
+
+    fun searchFill(song: Song, part: GdStudioLibrary.FillPart) {
+        if (_fillUi.value !is FillUi.Idle) return
+        viewModelScope.launch {
+            _fillUi.value = FillUi.Searching
+            val options = runCatching { gdStudioMatcher.topMatches(song) }.getOrDefault(emptyList())
+            _fillUi.value = if (options.isEmpty()) FillUi.NotFound(part) else FillUi.Choose(part, options)
+        }
+    }
+
+    fun applyFill(song: Song, option: ScoredTrack) {
+        val part = (_fillUi.value as? FillUi.Choose)?.part ?: return
+        viewModelScope.launch {
+            _fillUi.value = FillUi.Applying
+            val exists = runCatching { gdStudioLibrary.hasStored(song, part) }.getOrDefault(false)
+            if (exists) {
+                _fillUi.value = FillUi.ConfirmOverwrite(part, option)
+            } else {
+                commitFill(song, option, part)
+            }
+        }
+    }
+
+    fun confirmOverwrite(song: Song) {
+        val pending = _fillUi.value as? FillUi.ConfirmOverwrite ?: return
+        viewModelScope.launch {
+            _fillUi.value = FillUi.Applying
+            commitFill(song, pending.option, pending.part)
+        }
+    }
+
+    private suspend fun commitFill(song: Song, option: ScoredTrack, part: GdStudioLibrary.FillPart) {
+        val message = runCatching {
+            gdStudioLibrary.applyFill(song, option.track, part)
+        }.getOrElse { error ->
+            error.message?.takeIf { it.isNotBlank() } ?: "补齐失败"
+        }
+        _fillUi.value = FillUi.Idle
+        _fillMessage.emit(message)
+    }
 
     data class SongLocationInfo(
         val label: String,

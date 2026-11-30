@@ -895,7 +895,7 @@ constructor(
                     while (cursor.moveToNext()) {
                         try {
                             val data = cursor.getString(dataCol) ?: continue
-                            if (data.contains("/Music/GD音乐台/")) continue
+                            if (data.contains("/Music/GD音乐台/") && musicDao.getSongByPath(data) != null) continue
                             val lastSlash = data.lastIndexOf('/')
                             if (lastSlash > 0) {
                                 val normalizedParent = data.substring(0, lastSlash)

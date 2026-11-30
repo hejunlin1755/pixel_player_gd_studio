@@ -41,6 +41,11 @@ class GdStudioRepository @Inject constructor(
         .callTimeout(12, TimeUnit.SECONDS)
         .readTimeout(10, TimeUnit.SECONDS)
         .build()
+    private val searchClient = client.newBuilder()
+        .callTimeout(5, TimeUnit.SECONDS)
+        .readTimeout(5, TimeUnit.SECONDS)
+        .connectTimeout(4, TimeUnit.SECONDS)
+        .build()
 
     private val fallbackNotices = MutableSharedFlow<String>(extraBufferCapacity = 4)
     val fallbackNotice = fallbackNotices.asSharedFlow()
@@ -54,7 +59,8 @@ class GdStudioRepository @Inject constructor(
         keyword: String,
         page: Int = 1,
         count: Int = 20,
-        album: Boolean = false
+        album: Boolean = false,
+        apiOnly: Boolean = false
     ): List<Track> = withContext(Dispatchers.IO) {
         val stable = GdStudioApi.playbackSource(source)
         if (!GdStudioApi.isStableSource(stable)) {
@@ -71,6 +77,7 @@ class GdStudioRepository @Inject constructor(
                 "count" to count.coerceIn(1, 50).toString(),
                 "pages" to page.coerceAtLeast(1).toString()
             ),
+            allowWebFallback = !apiOnly
         )
         GdStudioApi.parseSearch(body)
     }
@@ -102,17 +109,24 @@ class GdStudioRepository @Inject constructor(
         null
     }
 
-    suspend fun coverUrl(source: String, picId: String, size: String = "300"): String? = withContext(Dispatchers.IO) {
+    fun forgetStream(source: String, trackId: String) {
+        val stable = GdStudioApi.playbackSource(source)
+        val prefix = "$stable|$trackId|"
+        streamCache.keys.removeIf { it.startsWith(prefix) }
+    }
+
+    suspend fun coverUrl(source: String, picId: String, size: String = "1000"): String? = withContext(Dispatchers.IO) {
         val stable = GdStudioApi.playbackSource(source)
         if (!GdStudioApi.isStableSource(stable) || picId.isBlank()) return@withContext null
-        val cacheKey = "$stable|$picId|$size"
+        val requested = size.toIntOrNull()?.takeIf { it in 300..1000 }?.toString() ?: "1000"
+        val cacheKey = "$stable|$picId|$requested"
         coverCache[cacheKey]?.let { return@withContext it }
         val body = get(
             mapOf(
                 "types" to "pic",
                 "source" to stable,
                 "id" to picId,
-                "size" to if (size == "500") "500" else "300"
+                "size" to requested
             ),
         )
         GdStudioApi.parsePic(body)?.also { remember(coverCache, cacheKey, it, 64) }
@@ -131,16 +145,15 @@ class GdStudioRepository @Inject constructor(
         GdStudioApi.parseLyrics(body)
     }
 
-    private suspend fun get(query: Map<String, String>): String {
+    private suspend fun get(query: Map<String, String>, allowWebFallback: Boolean = true): String {
         val mode = userPreferences.gdRouteModeFlow.first()
         if (mode == "web") return fromPage(query)
-        val webFallback = mode != "api" && (
-            query["types"] == "search" || query["types"] == "search_album" || query["types"] == "url"
-        )
+        val webTypes = setOf("search", "search_album", "url", "pic", "lyric")
+        val webFallback = allowWebFallback && mode != "api" && query["types"] in webTypes
         try {
             return getFromApi(query)
         } catch (error: HumanCheckException) {
-            if (query["types"] !in setOf("search", "search_album", "url")) throw error
+            if (query["types"] !in webTypes) throw error
             webGate.awaitClearance()
             page.discard()
             try {
@@ -192,6 +205,8 @@ class GdStudioRepository @Inject constructor(
         val message = when (type) {
             "search" -> "正在改用网站页面获取列表"
             "url" -> "正在改用网站页面获取下载地址"
+            "pic" -> "正在改用网站页面获取封面"
+            "lyric" -> "正在改用网站页面获取歌词"
             else -> return
         }
         val now = System.currentTimeMillis()
@@ -222,7 +237,8 @@ class GdStudioRepository @Inject constructor(
             query.forEach { (key, value) -> addQueryParameter(key, value) }
         }.build()
         val request = Request.Builder().url(url).get().build()
-        client.newCall(request).execute().use { response ->
+        val http = if (query["types"] == "search") searchClient else client
+        http.newCall(request).execute().use { response ->
             val body = response.body?.string().orEmpty()
             if (isHumanCheck(response, body)) {
                 throw HumanCheckException(url.toString())
@@ -247,7 +263,7 @@ class GdStudioRepository @Inject constructor(
     private data class CachedStream(val url: String, val at: Long)
 
     companion object {
-        private const val STREAM_CACHE_MS = 10 * 60 * 1000L
+        private const val STREAM_CACHE_MS = 60 * 1000L
         private const val FALLBACK_NOTICE_MS = 10_000L
     }
 }

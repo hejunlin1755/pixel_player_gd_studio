@@ -104,7 +104,7 @@ class SearchStateHolder @Inject constructor(
         searchJob?.cancel()
         searchJob = scope?.launch {
             searchRequests
-                .debounce(SEARCH_DEBOUNCE_MS)
+                .debounce { request -> if (request.fetchOnline) 0L else SEARCH_DEBOUNCE_MS }
                 .collectLatest { request ->
                     val normalizedQuery = request.query
 
@@ -125,6 +125,7 @@ class SearchStateHolder @Inject constructor(
                     try {
                         val currentFilter = _selectedSearchFilter.value
                         coroutineScope {
+                            val shownLocal = java.util.concurrent.atomic.AtomicReference<List<SearchResultItem>>(emptyList())
                             val localDeferred = async {
                                 withContext(Dispatchers.IO) {
                                     musicRepository.searchAll(normalizedQuery, currentFilter).first()
@@ -143,7 +144,22 @@ class SearchStateHolder @Inject constructor(
                                 (currentFilter == SearchFilterType.ALL || currentFilter == SearchFilterType.SONGS)
                             val onlineDeferred = if (fetchesOnline) {
                                 async {
-                                    withTimeout(20_000) { gdStudioLibrary.search(normalizedQuery) }
+                                    val first = withTimeout(8_000) { gdStudioLibrary.search(normalizedQuery) }
+                                    if (request.requestId == latestSearchRequestId.get()) {
+                                        rememberedOnlineSongs = first
+                                        rememberedOnlineQuery = normalizedQuery
+                                        _searchResults.value = mergeOnlineSongs(shownLocal.get(), first)
+                                        _onlineFailure.value = null
+                                        _searchStatus.value = SearchStatus.Ready
+                                    }
+                                    val more = runCatching { gdStudioLibrary.searchOtherSources(normalizedQuery) }.getOrDefault(emptyList())
+                                    val listed = (first + more).distinctBy { it.id }
+                                    if (request.requestId == latestSearchRequestId.get() && more.isNotEmpty()) {
+                                        rememberedOnlineSongs = listed
+                                        _searchResults.value = mergeOnlineSongs(shownLocal.get(), listed)
+                                    }
+                                    val covered = runCatching { gdStudioLibrary.withCovers(listed) }.getOrDefault(listed)
+                                    covered
                                 }
                             } else {
                                 null
@@ -154,11 +170,13 @@ class SearchStateHolder @Inject constructor(
                                 localDeferred.cancel()
                                 emptyList()
                             }
+                            shownLocal.set(local)
                             if (request.requestId != latestSearchRequestId.get()) return@coroutineScope
-                            _searchResults.value = mergeOnlineSongs(
-                                local,
-                                keptOnlineSongs(normalizedQuery, currentFilter)
-                            )
+                            if (rememberedOnlineQuery != normalizedQuery) {
+                                _searchResults.value = mergeOnlineSongs(local, emptyList())
+                            } else {
+                                _searchResults.value = mergeOnlineSongs(local, rememberedOnlineSongs)
+                            }
                             if (onlineDeferred == null) {
                                 _searchStatus.value = SearchStatus.Ready
                                 return@coroutineScope

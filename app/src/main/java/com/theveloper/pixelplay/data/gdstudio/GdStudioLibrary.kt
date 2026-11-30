@@ -12,6 +12,8 @@ import com.kyant.taglib.Picture
 import com.kyant.taglib.TagLib
 import com.theveloper.pixelplay.data.database.AlbumEntity
 import com.theveloper.pixelplay.data.database.ArtistEntity
+import com.theveloper.pixelplay.data.database.LyricsDao
+import com.theveloper.pixelplay.data.database.LyricsEntity
 import com.theveloper.pixelplay.data.database.MusicDao
 import com.theveloper.pixelplay.data.database.SongArtistCrossRef
 import com.theveloper.pixelplay.data.database.SongEntity
@@ -22,12 +24,15 @@ import com.theveloper.pixelplay.data.model.Song
 import com.theveloper.pixelplay.data.preferences.UserPreferencesRepository
 import com.theveloper.pixelplay.utils.SidecarMedia
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import java.io.ByteArrayOutputStream
@@ -47,32 +52,74 @@ class GdStudioLibrary @Inject constructor(
     private val repository: GdStudioRepository,
     private val userPreferences: UserPreferencesRepository,
     private val musicDao: MusicDao,
+    private val lyricsDao: LyricsDao,
     okHttpClient: OkHttpClient
 ) {
     val fallbackNotice = repository.fallbackNotice
+
+    private val cacheLocks = java.util.concurrent.ConcurrentHashMap<Long, Mutex>()
 
     private val downloadClient = okHttpClient.newBuilder()
         .readTimeout(2, TimeUnit.MINUTES)
         .callTimeout(3, TimeUnit.MINUTES)
         .build()
 
+    private val imageClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .callTimeout(45, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
+    enum class FillPart { INFO, COVER, LYRICS }
+
+    suspend fun hasStored(song: Song, part: FillPart): Boolean = withContext(Dispatchers.IO) {
+        when (part) {
+            FillPart.INFO -> {
+                val tags = readTagMap(song)
+                listOf("TITLE", "ARTIST", "ALBUMARTIST", "ALBUM").any { !blankMeta(tags[it]) }
+            }
+            FillPart.COVER -> coverOnFile(song)
+            FillPart.LYRICS -> lyricsOnFile(song)
+        }
+    }
+
+    suspend fun applyFill(song: Song, track: Track, part: FillPart): String = withContext(Dispatchers.IO) {
+        when (part) {
+            FillPart.INFO -> fillInfo(song, track)
+            FillPart.COVER -> fillCover(song, track)
+            FillPart.LYRICS -> fillLyrics(song, track)
+        }
+    }
+
+    /** Netease results only, the same single request the website makes. */
     suspend fun search(query: String): List<Song> {
         if (query.isBlank()) return emptyList()
-        val outcomes = coroutineScope {
-            GdStudioApi.stableSources.map { source ->
+        val tracks = try {
+            repository.search("netease", query, count = 20, apiOnly = true)
+        } catch (error: kotlinx.coroutines.CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            repository.search("netease", query, count = 20)
+        }
+        return songsOf(tracks)
+    }
+
+    suspend fun searchOtherSources(query: String): List<Song> {
+        if (query.isBlank()) return emptyList()
+        val tracks = coroutineScope {
+            listOf("joox", "bilibili").map { source ->
                 async(Dispatchers.IO) {
-                    runCatching { repository.search(source, query, count = 8) }
+                    runCatching { repository.search(source, query, count = 10, apiOnly = true) }.getOrDefault(emptyList())
                 }
-            }.awaitAll()
+            }.awaitAll().flatten()
         }
-        if (outcomes.all { it.isFailure }) {
-            val reason = outcomes.mapNotNull { it.exceptionOrNull()?.message?.trim() }
-                .filter { it.isNotEmpty() }
-                .distinct()
-                .joinToString("；")
-            throw GdStudioException(reason.ifBlank { "在线搜索失败" })
-        }
-        val tracks = outcomes.mapNotNull { it.getOrNull() }.flatten()
+        return songsOf(tracks)
+    }
+
+    suspend fun withCovers(songs: List<Song>): List<Song> = attachCovers(songs)
+
+    private suspend fun songsOf(tracks: List<Track>): List<Song> {
         val quality = userPreferences.gdCacheQualityFlow.first()
         val songs = mutableListOf<Song>()
         for (track in tracks.distinctBy { "${it.source}:${it.id}" }) {
@@ -80,7 +127,7 @@ class GdStudioLibrary @Inject constructor(
             val saved = musicDao.getSongByIdOnce(songId)?.toSong()
             songs += saved ?: remoteSong(track, songId, quality)
         }
-        return attachCovers(songs)
+        return songs
     }
 
     private suspend fun attachCovers(songs: List<Song>): List<Song> = coroutineScope {
@@ -155,35 +202,75 @@ class GdStudioLibrary @Inject constructor(
         playable
     }
 
+    suspend fun findPlayable(song: Song): Song? = withContext(Dispatchers.IO) {
+        val songId = asPlayable(song).id.toLongOrNull() ?: return@withContext null
+        storedPlayable(songId)
+    }
+
+    suspend fun fileForPlayback(uriString: String): Uri? = withContext(Dispatchers.IO) {
+        val ref = GdStudioApi.parseTrackUri(uriString) ?: return@withContext null
+        val songId = stableId("song:${ref.source}:${ref.trackId}")
+        storedPlayable(songId)?.let { ready ->
+            val uri = com.theveloper.pixelplay.utils.MediaItemBuilder.playbackUri(ready)
+            if (uri.scheme == "file" || uri.scheme == "content") return@withContext uri
+        }
+        val ready = ensureCached(
+            Song(
+                id = songId.toString(),
+                title = "",
+                artist = "",
+                artistId = 0L,
+                album = "",
+                albumId = 0L,
+                path = "",
+                contentUriString = uriString,
+                albumArtUriString = null,
+                duration = 0L,
+                mimeType = null,
+                bitrate = null,
+                sampleRate = null
+            )
+        )
+        val uri = com.theveloper.pixelplay.utils.MediaItemBuilder.playbackUri(ready)
+        uri.takeIf { it.scheme == "file" || it.scheme == "content" }
+    }
+
+    suspend fun discardCachedAudio(uriString: String) = withContext(Dispatchers.IO) {
+        val ref = GdStudioApi.parseTrackUri(uriString) ?: return@withContext
+        repository.forgetStream(ref.source, ref.trackId)
+        val songId = stableId("song:${ref.source}:${ref.trackId}")
+        findCachedAudio(songId, ref.br)?.delete()
+    }
+
     suspend fun ensureCached(song: Song): Song = withContext(Dispatchers.IO) {
         val quality = userPreferences.gdCacheQualityFlow.first()
         val playable = withQuality(asPlayable(song), quality)
         val songId = playable.id.toLong()
-        musicDao.getSongByIdOnce(songId)?.let { existing ->
-            if (isLibraryFile(existing.filePath)) return@withContext existing.toSong()
-            if (isCacheFile(existing.filePath) &&
-                cachedAtQuality(existing.filePath, songId, quality) &&
-                File(existing.filePath).let { it.isFile && it.length() > 0L }
-            ) {
-                return@withContext existing.toSong().copy(contentUriString = playable.contentUriString)
-            }
-        }
+        cacheLocks.getOrPut(songId) { Mutex() }.withLock {
+        storedPlayable(songId)?.let { return@withContext it }
         val ready = playable.path.takeIf { isCacheFile(it) && cachedAtQuality(it, songId, quality) }?.let(::File)
-        if (ready != null && ready.isFile && ready.length() > 0L) {
+        if (ready != null && playableAudio(ready)) {
+            ready.setLastModified(System.currentTimeMillis())
             return@withContext playable
         }
         val ref = GdStudioApi.parseTrackUri(playable.contentUriString)
             ?: throw GdStudioException("无法识别这首歌")
         val directory = File(context.cacheDir, "gdstudio").apply { mkdirs() }
-        val audioFile = findCachedAudio(songId, ref.br) ?: run {
+        val audioFile = findCachedAudio(songId, ref.br)?.takeIf { playableAudio(it) } ?: run {
+            findCachedAudio(songId, ref.br)?.delete()
             val streamUrl = repository.streamUrl(ref.source, ref.trackId, ref.br)
                 ?: throw GdStudioException("没有拿到音频地址")
             val created = File(directory, "$songId-${ref.br}${extensionOf(streamUrl, ref.br)}")
-            if (!created.isFile || created.length() == 0L) {
+            try {
                 download(streamUrl, created)
+            } catch (error: Exception) {
+                created.delete()
+                repository.forgetStream(ref.source, ref.trackId)
+                throw error
             }
             created
         }
+        audioFile.setLastModified(System.currentTimeMillis())
         prunePlayCache(directory, audioFile)
         val coverFile = cacheCover(directory, songId, ref.source, picIdOf(playable))
         val lyrics = runCatching { repository.lyrics(ref.source, ref.lyricId) }.getOrNull()
@@ -208,6 +295,7 @@ class GdStudioLibrary @Inject constructor(
             )
         }
         cached
+        }
     }
 
     suspend fun downloadToMusic(song: Song): String = withContext(Dispatchers.IO) {
@@ -338,15 +426,300 @@ class GdStudioLibrary @Inject constructor(
         }
     }
 
-    private suspend fun fetchCover(songId: Long, source: String, picId: String, artworkUri: String?): File? {
+    private suspend fun fetchCover(
+        songId: Long,
+        source: String,
+        picId: String,
+        artworkUri: String?,
+        force: Boolean = false
+    ): File? {
         val directory = File(context.cacheDir, "gdstudio").apply { mkdirs() }
-        cacheCover(directory, songId, source, picId)?.let { return it }
+        cacheCover(directory, songId, source, picId, force)?.let { return it }
         val remote = artworkUri?.takeIf { it.startsWith("http") } ?: return null
         val file = File(directory, "$songId.jpg")
+        if (!force && isImageFile(file)) return file
         return runCatching {
-            download(remote, file)
-            file.takeIf { it.isFile && it.length() > 0L }
+            downloadImage(remote, file, force)
+            file.takeIf(::isImageFile)
         }.getOrNull()
+    }
+
+    private suspend fun fillInfo(song: Song, track: Track): String {
+        val title = track.name.trim().ifBlank { song.title }
+        val artist = track.artists.joinToString(", ").trim().ifBlank { song.displayArtist }
+        val album = track.album.trim().ifBlank { song.album }
+        val songId = song.id.toLongOrNull() ?: return "这首歌还不能补信息"
+        val target = writableAudio(song)
+        val wrote = target?.let { writeTags(it, title, artist, album, null, null, force = true) } == true
+        contentUriOf(song)?.let { writeColumns(it, title, artist, album) }
+        val artistChanged = artist != song.displayArtist
+        val artistId = if (artistChanged) stableId("artist:$artist") else song.artistId
+        val existingArtists = musicDao.getSongByIdOnce(songId)?.artistsJson
+        if (artistChanged) {
+            musicDao.updateSongMetadataAndArtistLinks(
+                songId = songId,
+                title = title,
+                artist = artist,
+                artistId = artistId,
+                artistsJson = """[{"id":$artistId,"name":${jsonString(artist)},"primary":true}]""",
+                album = album,
+                genre = song.genre,
+                trackNumber = song.trackNumber,
+                discNumber = song.discNumber,
+                artistsToEnsure = listOf(ArtistEntity(id = artistId, name = artist, trackCount = 1)),
+                crossRefs = listOf(SongArtistCrossRef(songId = songId, artistId = artistId, isPrimary = true))
+            )
+        } else {
+            musicDao.updateSongMetadata(
+                songId = songId,
+                title = title,
+                artist = song.artist,
+                artistId = song.artistId,
+                artistsJson = existingArtists,
+                album = album,
+                genre = song.genre,
+                trackNumber = song.trackNumber,
+                discNumber = song.discNumber
+            )
+        }
+        return if (wrote) "已写入这首歌" else "没有权限修改这首歌的文件"
+    }
+
+    private suspend fun fillCover(song: Song, track: Track): String {
+        if (track.picId.isBlank()) return "未找到"
+        val songId = song.id.toLongOrNull() ?: return "这首歌还不能补封面"
+        val cover = fetchCover(songId, track.source, track.picId, null, force = true) ?: return "未找到"
+        val kept = keepCover(songId, cover) ?: cover
+        val audio = localAudioFile(song)
+        val target = audio ?: writableAudio(song)
+        val wroteFile = target?.let {
+            runCatching { writeTags(it, song.title, song.artist, song.album, null, kept, force = true) }.isSuccess
+        } == true
+        val wroteSibling = audio?.let { publishCover(it, kept) } == true
+        musicDao.updateSongAlbumArt(songId, Uri.fromFile(kept).toString())
+        return when {
+            wroteFile || wroteSibling -> "已下载封面并写入这首歌"
+            else -> "封面已下载，这首歌的原文件没有权限修改"
+        }
+    }
+
+    private suspend fun fillLyrics(song: Song, track: Track): String {
+        if (track.lyricId.isBlank()) return "未找到"
+        val text = lyricsWithRetry(track) ?: return "未找到"
+        val songId = song.id.toLongOrNull() ?: return "这首歌还不能补歌词"
+        val audio = localAudioFile(song)
+        val target = audio ?: writableAudio(song)
+        val wroteFile = target?.let {
+            runCatching { writeTags(it, song.title, song.artist, song.album, text, null, force = true) }.isSuccess
+        } == true
+        val wroteSibling = audio?.let { publishLyrics(it, text) } == true
+        lyricsDao.insert(LyricsEntity(songId = songId, content = text, isSynced = text.contains("["), source = "gdstudio"))
+        musicDao.updateLyrics(songId, text)
+        return when {
+            wroteFile || wroteSibling -> "已下载歌词并写入这首歌"
+            else -> "歌词已下载，这首歌的原文件没有权限修改"
+        }
+    }
+
+    private suspend fun lyricsWithRetry(track: Track): String? {
+        repeat(3) {
+            val text = runCatching { repository.lyrics(track.source, track.lyricId) }.getOrNull()
+            if (!text.isNullOrBlank()) return text
+        }
+        return null
+    }
+
+    private fun filled(current: String, incoming: String): String {
+        val next = incoming.trim()
+        if (next.isBlank() || blankMeta(next)) return current
+        return if (blankMeta(current)) next else current
+    }
+
+    private fun alreadyHasCover(song: Song): Boolean {
+        val art = song.albumArtUriString
+        if (!art.isNullOrBlank() && !art.startsWith("http")) {
+            val file = when {
+                art.startsWith("file:") -> Uri.parse(art).path?.let(::File)
+                art.startsWith("/") -> File(art)
+                else -> null
+            }
+            if (file != null && isImageFile(file)) return true
+        }
+        val audio = localAudioFile(song) ?: return false
+        if (siblingPresent(audio, ".jpg") || siblingPresent(audio, ".jpeg")) return true
+        return embeddedPicture(audio)
+    }
+
+    private suspend fun alreadyHasLyrics(song: Song): Boolean {
+        val songId = song.id.toLongOrNull() ?: return false
+        val stored = lyricsDao.getLyrics(songId)?.content?.takeIf { it.isNotBlank() }
+            ?: musicDao.getSongByIdOnce(songId)?.lyrics?.takeIf { it.isNotBlank() }
+        if (!stored.isNullOrBlank()) return true
+        val audio = localAudioFile(song) ?: return false
+        return siblingPresent(audio, ".lrc")
+    }
+
+    private fun embeddedPicture(audio: File): Boolean {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(audio.absolutePath)
+            retriever.embeddedPicture != null
+        } catch (_: Exception) {
+            false
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun localAudioFile(song: Song): File? {
+        song.path.takeIf { it.isNotBlank() }?.let(::File)?.takeIf { it.isFile && it.length() > 0L }?.let { return it }
+        val uri = runCatching { Uri.parse(song.contentUriString) }.getOrNull() ?: return null
+        if (uri.scheme == "file") return uri.path?.let(::File)?.takeIf { it.isFile && it.length() > 0L }
+        return null
+    }
+
+    private fun writableAudio(song: Song): Any? {
+        return localAudioFile(song) ?: runCatching { Uri.parse(song.contentUriString) }.getOrNull()
+            ?.takeIf { it.scheme == "content" }
+    }
+
+    private fun writeTags(
+        target: Any,
+        title: String,
+        artist: String,
+        album: String,
+        lyrics: String?,
+        cover: File?,
+        force: Boolean = false
+    ): Boolean {
+        return when (target) {
+            is File -> writeTags(target, title, artist, album, lyrics, cover, force)
+            is Uri -> writeTags(target, title, artist, album, lyrics, cover, force)
+            else -> false
+        }
+    }
+
+    private fun contentUriOf(song: Song): Uri? {
+        return runCatching { Uri.parse(song.contentUriString) }.getOrNull()
+            ?.takeIf { it.scheme == "content" }
+    }
+
+    private fun openReadFd(song: Song): ParcelFileDescriptor? {
+        localAudioFile(song)?.let { file ->
+            return runCatching { ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY) }.getOrNull()
+        }
+        val uri = contentUriOf(song) ?: return null
+        return runCatching { context.contentResolver.openFileDescriptor(uri, "r") }.getOrNull()
+    }
+
+    private fun readTagMap(song: Song): Map<String, String> {
+        val descriptor = openReadFd(song) ?: return emptyMap()
+        return descriptor.use { fd ->
+            val props = runCatching { TagLib.getMetadata(fd.dup().detachFd())?.propertyMap }.getOrNull()
+            props?.mapValues { (_, value) -> value.firstOrNull().orEmpty() }.orEmpty()
+        }
+    }
+
+    private fun coverOnFile(song: Song): Boolean {
+        val audio = localAudioFile(song)
+        if (audio != null && (siblingPresent(audio, ".jpg") || siblingPresent(audio, ".jpeg") || embeddedPicture(audio))) {
+            return true
+        }
+        val uri = contentUriOf(song) ?: return false
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, uri)
+            retriever.embeddedPicture != null
+        } catch (_: Exception) {
+            false
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private suspend fun lyricsOnFile(song: Song): Boolean {
+        val tags = readTagMap(song)
+        if (!blankMeta(tags["LYRICS"])) return true
+        val audio = localAudioFile(song)
+        if (audio != null && siblingPresent(audio, ".lrc")) return true
+        val songId = song.id.toLongOrNull() ?: return false
+        val stored = lyricsDao.getLyrics(songId)?.content
+        return !blankMeta(stored)
+    }
+
+    private fun siblingPresent(audio: File, extension: String): Boolean {
+        val file = File(audio.parentFile, audio.nameWithoutExtension + extension)
+        return if (extension == ".lrc") file.isFile && file.length() > 0L else isImageFile(file)
+    }
+
+    private fun publishCoverIfAbsent(audio: File, cover: File?): Boolean {
+        if (siblingPresent(audio, ".jpg") || siblingPresent(audio, ".jpeg")) return false
+        return publishCover(audio, cover)
+    }
+
+    private fun publishLyricsIfAbsent(audio: File, lyrics: String): Boolean {
+        if (siblingPresent(audio, ".lrc")) return false
+        return publishLyrics(audio, lyrics)
+    }
+
+    private suspend fun downloadImage(url: String, destination: File, force: Boolean = false) = withContext(Dispatchers.IO) {
+        if (!force && isImageFile(destination)) return@withContext
+        if (force && destination.exists()) destination.delete()
+        destination.parentFile?.mkdirs()
+        var last: Exception? = null
+        repeat(3) { attempt ->
+            val partial = File(destination.parentFile, destination.name + ".part")
+            try {
+                partial.delete()
+                imageClient.newCall(imageRequest(url)).execute().use { response ->
+                    if (!response.isSuccessful) throw GdStudioException("封面下载失败（${response.code}）")
+                    val body = response.body ?: throw GdStudioException("封面下载失败")
+                    partial.outputStream().use { output -> body.byteStream().copyTo(output) }
+                }
+                if (!isImageFile(partial)) throw GdStudioException("封面不是图片")
+                if (isImageFile(destination)) {
+                    partial.delete()
+                    return@withContext
+                }
+                if (destination.exists()) destination.delete()
+                if (!partial.renameTo(destination)) {
+                    partial.copyTo(destination, overwrite = true)
+                    partial.delete()
+                }
+                return@withContext
+            } catch (error: Exception) {
+                partial.delete()
+                last = error
+                if (attempt < 2) Thread.sleep(600L * (attempt + 1))
+            }
+        }
+        throw last ?: GdStudioException("封面下载失败")
+    }
+
+    private fun imageRequest(url: String): Request {
+        val host = runCatching { url.toHttpUrl().host }.getOrNull().orEmpty()
+        val referer = when {
+            host.contains("126.net") || host.contains("163.com") -> "https://music.163.com/"
+            host.contains("joox.com") -> "https://www.joox.com/"
+            else -> "https://music.gdstudio.org/"
+        }
+        return Request.Builder()
+            .url(url)
+            .header("User-Agent", GdStudioApi.WEB_UA)
+            .header("Referer", referer)
+            .header("Accept", "image/avif,image/webp,image/*,*/*;q=0.8")
+            .build()
+    }
+
+    private fun isImageFile(file: File): Boolean {
+        if (!file.isFile || file.length() < 32L) return false
+        val head = ByteArray(12)
+        val read = runCatching { file.inputStream().use { it.read(head) } }.getOrDefault(-1)
+        if (read < 3) return false
+        if (head[0] == 0xFF.toByte() && head[1] == 0xD8.toByte()) return true
+        if (head[0] == 0x89.toByte() && head[1] == 0x50.toByte()) return true
+        if (head[0] == 0x47.toByte() && head[1] == 0x49.toByte()) return true
+        return read >= 4 && head.decodeToString(0, 4) == "RIFF"
     }
 
     private fun publishLyrics(audio: File, lyrics: String?): Boolean {
@@ -452,9 +825,9 @@ class GdStudioLibrary @Inject constructor(
         lyrics: String?,
         cover: File?,
         force: Boolean = false
-    ) {
-        val descriptor = runCatching { context.contentResolver.openFileDescriptor(target, "rw") }.getOrNull() ?: return
-        writeTags(descriptor, title, artist, album, lyrics, cover, force)
+    ): Boolean {
+        val descriptor = runCatching { context.contentResolver.openFileDescriptor(target, "rw") }.getOrNull() ?: return false
+        return writeTags(descriptor, title, artist, album, lyrics, cover, force)
     }
 
     private fun writeTags(
@@ -465,11 +838,11 @@ class GdStudioLibrary @Inject constructor(
         lyrics: String?,
         cover: File?,
         force: Boolean = false
-    ) {
+    ): Boolean {
         val descriptor = runCatching {
             ParcelFileDescriptor.open(target, ParcelFileDescriptor.MODE_READ_WRITE)
-        }.getOrNull() ?: return
-        writeTags(descriptor, title, artist, album, lyrics, cover, force)
+        }.getOrNull() ?: return false
+        return writeTags(descriptor, title, artist, album, lyrics, cover, force)
     }
 
     private fun writeTags(
@@ -480,8 +853,8 @@ class GdStudioLibrary @Inject constructor(
         lyrics: String?,
         cover: File?,
         force: Boolean
-    ) {
-        descriptor.use { fd ->
+    ): Boolean {
+        return descriptor.use { fd ->
             val existing = runCatching { TagLib.getMetadata(fd.dup().detachFd())?.propertyMap }.getOrNull()
             val map = HashMap<String, Array<String>>()
             existing?.forEach { (key, value) -> map[key] = value }
@@ -494,9 +867,9 @@ class GdStudioLibrary @Inject constructor(
             fill("ALBUMARTIST", artist)
             fill("ALBUM", album)
             fill("LYRICS", lyrics.orEmpty())
-            runCatching { TagLib.savePropertyMap(fd.dup().detachFd(), map) }
-            val jpeg = cover?.let { jpegBytes(it) } ?: return
-            runCatching {
+            val saved = runCatching { TagLib.savePropertyMap(fd.dup().detachFd(), map) }.isSuccess
+            val jpeg = cover?.let { jpegBytes(it) } ?: return@use saved
+            val pictured = runCatching {
                 TagLib.savePictures(
                     fd.dup().detachFd(),
                     arrayOf(
@@ -508,7 +881,8 @@ class GdStudioLibrary @Inject constructor(
                         )
                     )
                 )
-            }
+            }.isSuccess
+            saved || pictured
         }
     }
 
@@ -535,7 +909,8 @@ class GdStudioLibrary @Inject constructor(
     private fun blankMeta(value: String?): Boolean {
         val text = value.orEmpty().trim().lowercase()
         return text.isEmpty() || text == "<unknown>" || text == "unknown" ||
-            text == "unknown artist" || text == "unknown album" || text == "unknown title"
+            text == "unknown artist" || text == "unknown album" || text == "unknown title" ||
+            text == "未知" || text == "未知歌手" || text == "未知专辑" || text == "未知歌曲"
     }
 
     private suspend fun saveSong(
@@ -598,24 +973,37 @@ class GdStudioLibrary @Inject constructor(
         return entity.toSong()
     }
 
-    private suspend fun cacheCover(directory: File, songId: Long, source: String, picId: String): File? {
+    private suspend fun cacheCover(
+        directory: File,
+        songId: Long,
+        source: String,
+        picId: String,
+        force: Boolean = false
+    ): File? {
         if (picId.isBlank()) return null
         val file = File(directory, "$songId.jpg")
-        if (file.isFile && file.length() > 0L) return file
-        val coverUrl = runCatching { repository.coverUrl(source, picId) }.getOrNull() ?: return null
-        return runCatching { download(coverUrl, file) }.fold(
-            onSuccess = { file.takeIf { it.isFile && it.length() > 0L } },
-            onFailure = { null }
-        )
+        if (!force && isImageFile(file)) return file
+        if (file.exists()) file.delete()
+        repeat(3) {
+            val coverUrl = runCatching { repository.coverUrl(source, picId) }.getOrNull()
+            if (!coverUrl.isNullOrBlank()) {
+                val saved = runCatching { downloadImage(coverUrl, file, force) }.isSuccess && isImageFile(file)
+                if (saved) return file
+                if (file.exists() && !isImageFile(file)) file.delete()
+            }
+        }
+        return null
     }
 
     private fun prunePlayCache(directory: File, keep: File) {
         val files = directory.listFiles()?.filter { it.isFile }?.sortedBy { it.lastModified() }?.toMutableList() ?: return
         var total = files.sumOf { it.length() }
         val limit = 400L * 1024 * 1024
+        val freshUntil = System.currentTimeMillis() - 3 * 60 * 60 * 1000L
         while (files.size > 8 && (files.size > 30 || total > limit)) {
             val oldest = files.removeAt(0)
             if (oldest.absolutePath == keep.absolutePath) continue
+            if (oldest.lastModified() > freshUntil) continue
             total -= oldest.length()
             oldest.delete()
         }
@@ -624,7 +1012,10 @@ class GdStudioLibrary @Inject constructor(
     private fun findCachedAudio(songId: Long, br: String): File? {
         val directory = File(context.cacheDir, "gdstudio")
         val files = directory.listFiles()?.filter { file ->
-            file.isFile && file.length() > 0L && file.extension.lowercase() !in setOf("jpg", "jpeg", "lrc", "txt")
+            file.isFile &&
+                file.length() > 0L &&
+                !file.name.endsWith(".part") &&
+                file.extension.lowercase() !in setOf("jpg", "jpeg", "lrc", "txt", "part")
         }.orEmpty()
         files.firstOrNull { it.name.startsWith("$songId-$br.") }?.let { return it }
         return files.firstOrNull { it.name.startsWith("$songId.") && sameCachedQuality(it, br) }
@@ -654,6 +1045,28 @@ class GdStudioLibrary @Inject constructor(
         } finally {
             runCatching { retriever.release() }
         }
+    }
+
+    private suspend fun storedPlayable(songId: Long): Song? {
+        val existing = musicDao.getSongByIdOnce(songId) ?: return null
+        val file = existing.filePath.takeIf { it.isNotBlank() }?.let(::File)
+        if (file != null && playableAudio(file)) {
+            if (isCacheFile(file.absolutePath)) file.setLastModified(System.currentTimeMillis())
+            return existing.toSong()
+        }
+        val uri = runCatching { Uri.parse(existing.contentUriString) }.getOrNull()
+        if (uri?.scheme == "content" && canRead(uri)) return existing.toSong()
+        return null
+    }
+
+    private fun playableAudio(file: File): Boolean {
+        if (!file.isFile || file.length() < 16 * 1024) return false
+        if (readDuration(file) > 0L) return true
+        val head = runCatching {
+            file.inputStream().use { input -> ByteArray(12).also { input.read(it) } }
+        }.getOrNull() ?: return false
+        val text = head.decodeToString().trimStart()
+        return !text.startsWith("<") && !text.startsWith("{")
     }
 
     private fun isPublicMusic(path: String): Boolean {
@@ -702,15 +1115,28 @@ class GdStudioLibrary @Inject constructor(
     }
 
     private fun download(url: String, destination: File) {
+        if (destination.isFile && destination.length() > 0L) return
+        val partial = File(destination.parentFile, destination.name + ".part")
+        partial.delete()
         val request = Request.Builder().url(url).build()
-        downloadClient.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) throw GdStudioException("下载失败（${response.code}）")
-            val body = response.body ?: throw GdStudioException("下载失败")
-            destination.outputStream().use { output -> body.byteStream().copyTo(output) }
+        try {
+            downloadClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) throw GdStudioException("下载失败（${response.code}）")
+                val body = response.body ?: throw GdStudioException("下载失败")
+                partial.outputStream().use { output -> body.byteStream().copyTo(output) }
+            }
+        } catch (error: Exception) {
+            partial.delete()
+            throw error
         }
-        if (destination.length() == 0L) {
-            destination.delete()
+        if (partial.length() == 0L || !playableAudio(partial)) {
+            partial.delete()
             throw GdStudioException("下载到的文件是空的")
+        }
+        if (destination.exists()) destination.delete()
+        if (!partial.renameTo(destination)) {
+            partial.copyTo(destination, overwrite = true)
+            partial.delete()
         }
     }
 

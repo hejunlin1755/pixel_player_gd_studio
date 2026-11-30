@@ -159,7 +159,8 @@ private data class SearchUiSlice(
     val selectedSearchFilter: SearchFilterType = SearchFilterType.ALL,
     val searchResults: ImmutableList<SearchResultItem> = persistentListOf(),
     val searchStatus: SearchStatus = SearchStatus.Idle,
-    val onlineSearchFailure: String? = null
+    val onlineSearchFailure: String? = null,
+    val searchHistory: ImmutableList<SearchHistoryItem> = persistentListOf()
 )
 
 @androidx.annotation.OptIn(UnstableApi::class)
@@ -237,7 +238,8 @@ fun SearchScreen(
                     selectedSearchFilter = uiState.selectedSearchFilter,
                     searchResults = uiState.searchResults,
                     searchStatus = uiState.searchStatus,
-                    onlineSearchFailure = uiState.onlineSearchFailure
+                    onlineSearchFailure = uiState.onlineSearchFailure,
+                    searchHistory = uiState.searchHistory
                 )
             }
             .distinctUntilChanged()
@@ -481,6 +483,23 @@ fun SearchScreen(
             ) { isGenreMode ->
                 if (isGenreMode) {
                     Column(modifier = Modifier.fillMaxSize()) {
+                        if (!isGenreSelectionMode && searchUiState.searchHistory.isNotEmpty()) {
+                            SearchHistoryList(
+                                historyItems = searchUiState.searchHistory,
+                                onHistoryClick = { query ->
+                                    searchQuery = query
+                                    playerViewModel.updateSearchQuery(query)
+                                    playerViewModel.onSearchQuerySubmitted(query)
+                                    playerViewModel.performSearch(query, fetchOnline = true)
+                                    keyboardController?.hide()
+                                },
+                                onHistoryDelete = playerViewModel::deleteSearchHistoryItem,
+                                onClearAllHistory = playerViewModel::clearSearchHistory,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 240.dp)
+                            )
+                        }
                         if (isGenreSelectionMode) {
                             SelectionActionRow(
                                 selectedCount = selectedGenres.size,
@@ -494,7 +513,10 @@ fun SearchScreen(
                                     .padding(horizontal = 16.dp, vertical = 6.dp)
                             )
                         }
-                        Box(modifier = Modifier.fillMaxSize()) {
+                        Box(modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f)
+                        ) {
                             GenreCategoriesGrid(
                                 genres = genres,
                                 onGenreClick = { genre ->
@@ -1014,10 +1036,10 @@ fun SearchHistoryList(
     historyItems: List<SearchHistoryItem>,
     onHistoryClick: (String) -> Unit,
     onHistoryDelete: (String) -> Unit,
-    onClearAllHistory: () -> Unit
+    onClearAllHistory: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    val localDensity = LocalDensity.current
-    Column {
+    Column(modifier = modifier) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
