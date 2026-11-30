@@ -18,6 +18,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import javax.inject.Inject
@@ -105,33 +106,45 @@ class GithubReleaseChecker @Inject constructor(
             .build()
         okHttpClient.newCall(request).execute().use { response ->
             if (!response.isSuccessful) return null
-            val json = JSONObject(response.body?.string().orEmpty())
-            val versionCode = VERSION_CODE.find(json.optString("body"))?.groupValues?.get(1)?.toIntOrNull()
-                ?: return null
-            val assets = json.optJSONArray("assets") ?: return null
+            val releases = JSONArray(response.body?.string().orEmpty())
             val abi = Build.SUPPORTED_ABIS.firstOrNull { it == "arm64-v8a" || it == "armeabi-v7a" }
                 ?: "arm64-v8a"
-            var downloadUrl = ""
-            for (index in 0 until assets.length()) {
-                val asset = assets.optJSONObject(index) ?: continue
-                val name = asset.optString("name")
-                if (name.endsWith(".apk") && name.contains(abi)) {
-                    downloadUrl = asset.optString("browser_download_url")
-                    break
-                }
+            var best: UpdateOffer? = null
+            for (index in 0 until releases.length()) {
+                val json = releases.optJSONObject(index) ?: continue
+                if (json.optBoolean("draft")) continue
+                val offer = offerFrom(json, abi) ?: continue
+                val current = best
+                if (current == null || offer.versionCode > current.versionCode) best = offer
             }
-            if (downloadUrl.isBlank()) return null
-            return UpdateOffer(
-                versionCode = versionCode,
-                versionName = json.optString("name").ifBlank { json.optString("tag_name") },
-                downloadUrl = downloadUrl
-            )
+            return best
         }
+    }
+
+    private fun offerFrom(json: JSONObject, abi: String): UpdateOffer? {
+        val versionCode = VERSION_CODE.find(json.optString("body"))?.groupValues?.get(1)?.toIntOrNull()
+            ?: return null
+        val assets = json.optJSONArray("assets") ?: return null
+        var downloadUrl = ""
+        for (index in 0 until assets.length()) {
+            val asset = assets.optJSONObject(index) ?: continue
+            val name = asset.optString("name")
+            if (name.endsWith(".apk") && name.contains(abi)) {
+                downloadUrl = asset.optString("browser_download_url")
+                break
+            }
+        }
+        if (downloadUrl.isBlank()) return null
+        return UpdateOffer(
+            versionCode = versionCode,
+            versionName = json.optString("name").ifBlank { json.optString("tag_name") },
+            downloadUrl = downloadUrl
+        )
     }
 
     private companion object {
         const val RELEASES_URL =
-            "https://api.github.com/repos/hejunlin1755/pixel_player_gd_studio/releases/latest"
+            "https://api.github.com/repos/hejunlin1755/pixel_player_gd_studio/releases?per_page=10"
         val VERSION_CODE = Regex("""versionCode:\s*(\d+)""")
     }
 }
