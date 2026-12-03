@@ -349,7 +349,8 @@ class GdStudioLibrary @Inject constructor(
         val durableCover = keepCover(songId, coverFile)
         writeTags(staged, playable.title, playable.artist, playable.album, lyrics, durableCover ?: coverFile)
         val displayName = musicFileName(playable, staged.extension.ifBlank { "mp3" })
-        val published = publishToMusic(staged, displayName, playable, lyrics, durableCover ?: coverFile)
+        val knownDuration = readDuration(staged)
+        val published = publishToMusic(staged, displayName, playable, lyrics, durableCover ?: coverFile, knownDuration)
         if (staged.absolutePath != published.file.absolutePath) staged.delete()
         val lyricsSaved = publishLyrics(published.file, lyrics)
         val coverSaved = publishCover(published.file, durableCover ?: coverFile)
@@ -362,7 +363,8 @@ class GdStudioLibrary @Inject constructor(
             lyrics = lyrics,
             duration = duration,
             contentUri = published.uri.toString(),
-            parent = published.file.parent.orEmpty(),
+            parent = published.file.parent?.takeIf { it.contains("GD音乐台") }
+                ?: "/storage/emulated/0/Music/GD音乐台",
             sourceType = SourceType.LOCAL
         )
         saveNote(lyricsSaved, coverSaved, !lyrics.isNullOrBlank(), coverFile != null)
@@ -375,7 +377,8 @@ class GdStudioLibrary @Inject constructor(
         displayName: String,
         song: Song,
         lyrics: String?,
-        cover: File?
+        cover: File?,
+        durationMs: Long
     ): PublishedSong {
         val resolver = context.contentResolver
         val collection = MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -389,6 +392,7 @@ class GdStudioLibrary @Inject constructor(
             put(MediaStore.Audio.Media.RELATIVE_PATH, "$MUSIC_FOLDER/")
             put(MediaStore.Audio.Media.IS_MUSIC, 1)
             put(MediaStore.Audio.Media.IS_PENDING, 1)
+            if (durationMs > 0L) put(MediaStore.Audio.Media.DURATION, durationMs)
         }
         val uri = resolver.insert(collection, values) ?: throw GdStudioException("无法保存到 Music 文件夹")
         try {

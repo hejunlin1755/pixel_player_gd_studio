@@ -29,14 +29,19 @@ fun buildLocalAudioSelection(minDurationMs: Int): Pair<String, Array<String>> {
     val midiExtensionSelection = MIDI_EXTENSION_SELECTION_ARGS.joinToString(" OR ") {
         "LOWER(${MediaStore.Audio.Media.DATA}) LIKE ?"
     }
+    val gdFolder = "(" +
+        "${MediaStore.Audio.Media.DATA} LIKE '%GD音乐台%'" +
+        " OR ${MediaStore.Audio.Media.RELATIVE_PATH} LIKE '%GD音乐台%'" +
+        ")"
     val selection = buildString {
         append("(")
         append("${MediaStore.Audio.Media.DURATION} >= ?")
         append(" OR LOWER(COALESCE(${MediaStore.Audio.Media.MIME_TYPE}, '')) IN ($midiMimePlaceholders)")
         append(" OR $midiExtensionSelection")
+        append(" OR $gdFolder")
         append(")")
-        append(" AND COALESCE(${MediaStore.Audio.Media.TITLE}, '') != ''")
-        append(" AND ${MediaStore.Audio.Media.DATA} IS NOT NULL")
+        append(" AND (COALESCE(${MediaStore.Audio.Media.TITLE}, '') != '' OR $gdFolder)")
+        append(" AND (${MediaStore.Audio.Media.DATA} IS NOT NULL OR ${MediaStore.Audio.Media.RELATIVE_PATH} LIKE '%GD音乐台%')")
     }
     return selection to arrayOf(clampedMinDurationMs.toString()) +
         MIDI_MIME_SELECTION_ARGS +

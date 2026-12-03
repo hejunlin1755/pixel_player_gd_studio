@@ -834,7 +834,8 @@ constructor(
                 MediaStore.Audio.Media.MIME_TYPE,
                 MediaStore.Audio.Media.TRACK,
                 MediaStore.Audio.Media.YEAR,
-                MediaStore.Audio.Media.DATE_MODIFIED
+                MediaStore.Audio.Media.DATE_MODIFIED,
+                MediaStore.Audio.Media.RELATIVE_PATH
         )
 
         // API 30+ supports GENRE in the main audio table
@@ -891,11 +892,24 @@ constructor(
                     val genreCol = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                         cursor.getColumnIndex(MediaStore.Audio.Media.GENRE)
                     } else -1
+                    val relativeCol = cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
 
                     while (cursor.moveToNext()) {
                         try {
-                            val data = cursor.getString(dataCol) ?: continue
-                            if (data.contains("/Music/GD音乐台/") && musicDao.getSongByPath(data) != null) continue
+                            val data = cursor.getString(dataCol).orEmpty()
+                            val relative = if (relativeCol >= 0) cursor.getString(relativeCol).orEmpty() else ""
+                            val mediaUri = ContentUris.withAppendedId(
+                                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                                cursor.getLong(idCol)
+                            ).toString()
+                            val downloadedHere = data.contains("GD音乐台") || relative.contains("GD音乐台")
+                            if (downloadedHere &&
+                                (musicDao.getSongByPath(data) != null ||
+                                    musicDao.getSongIdByContentUri(mediaUri) != null)
+                            ) {
+                                continue
+                            }
+                            if (data.isBlank() && !downloadedHere) continue
                             val lastSlash = data.lastIndexOf('/')
                             if (lastSlash > 0) {
                                 val normalizedParent = data.substring(0, lastSlash)
@@ -1187,7 +1201,7 @@ constructor(
             val dataCol = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DATA)
             while (cursor.moveToNext()) {
                 val data = cursor.getString(dataCol)
-                if (data != null && data.contains("/Music/GD音乐台/")) continue
+                if (data != null && data.contains("GD音乐台")) continue
                 if (data != null) {
                     val parentPath = File(data).parent
                     if (parentPath != null && directoryResolver.isBlocked(File(parentPath).absolutePath)) {
