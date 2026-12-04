@@ -29,23 +29,41 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v6
 
+      - name: Restore signing keystore from secret
+        id: secret-keystore
+        if: ${{ secrets.ANDROID_KEYSTORE_BASE64 != '' }}
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '\r\n' | base64 -d > vz-pixelplay.jks
+          STORE_PASS="${KEYSTORE_PASSWORD:-android}"
+          ALIAS="${KEY_ALIAS:-androiddebugkey}"
+          KEY_PASS="${KEY_PASSWORD:-android}"
+          printf 'storePassword=%s\nkeyAlias=%s\nkeyPassword=%s\n' "$STORE_PASS" "$ALIAS" "$KEY_PASS" > keystore.properties
+          echo "used=true" >> "$GITHUB_OUTPUT"
+
       - name: Cache keystore
         id: cache-keystore
+        if: steps.secret-keystore.outputs.used != 'true'
         uses: actions/cache@v5
         with:
           path: vz-pixelplay.jks
           key: ${{ runner.os }}-keystore-vz-pixelplay
 
 
-# This is not the official release key, those apk's will be universal and manually uploaded.
+# Fallback only when ANDROID_KEYSTORE_BASE64 secret is not configured.
       - name: Generate keystore if not cached
-        if: steps.cache-keystore.outputs.cache-hit != 'true'
+        if: steps.secret-keystore.outputs.used != 'true' && steps.cache-keystore.outputs.cache-hit != 'true'
         run: |
           keytool -genkey -v -keystore vz-pixelplay.jks -alias pixelplay-key -keyalg RSA -keysize 4096 -validity 10000 \
             -storepass 994273 -keypass 994273 \
             -dname "CN=PixelPlay, OU=Dev, O=PixelPlay, L=World, S=World, C=US"
 
-      - name: Create keystore.properties
+      - name: Create fallback keystore.properties
+        if: steps.secret-keystore.outputs.used != 'true'
         run: |
           echo "storePassword=994273" > keystore.properties
           echo "keyAlias=pixelplay-key" >> keystore.properties
