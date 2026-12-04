@@ -10,9 +10,12 @@ import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.concurrent.CountDownLatch
@@ -21,6 +24,7 @@ import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import javax.inject.Inject
 import javax.inject.Singleton
+import kotlin.coroutines.resume
 
 /**
  * Opens the GD Studio website and lets that page run its own search and download request.
@@ -38,12 +42,22 @@ class GdStudioPage @Inject constructor(
 
     @Volatile private var webView: WebView? = null
     @Volatile private var pageReady = false
+    @Volatile private var reloadWaiter: CompletableDeferred<Unit>? = null
     @Volatile private var deliveryId = 0L
     @Volatile private var delivery: ((Long, String) -> Unit)? = null
 
     fun discard() {
         pageReady = false
-        mainHandler.post { webView?.reload() }
+        val waiter = CompletableDeferred<Unit>()
+        reloadWaiter = waiter
+        mainHandler.post {
+            val view = webView
+            if (view == null) {
+                waiter.complete(Unit)
+            } else {
+                view.reload()
+            }
+        }
     }
 
     suspend fun query(params: Map<String, String>): String = lock.withLock {
@@ -60,6 +74,10 @@ class GdStudioPage @Inject constructor(
     private suspend fun ensurePage() {
         if (pageReady && webView != null) return
         if (webView == null) createWebView()
+        reloadWaiter?.let { waiter ->
+            withTimeoutOrNull(5_000L) { waiter.await() }
+            if (reloadWaiter === waiter) reloadWaiter = null
+        }
         val deadline = System.currentTimeMillis() + PAGE_TIMEOUT_MS
         while (System.currentTimeMillis() < deadline) {
             when (eval(READY_SCRIPT, 4_000)) {
@@ -87,7 +105,11 @@ class GdStudioPage @Inject constructor(
                     settings.cacheMode = WebSettings.LOAD_DEFAULT
                     settings.userAgentString = GdStudioApi.WEB_UA
                     settings.mediaPlaybackRequiresUserGesture = true
-                    webViewClient = WebViewClient()
+                    webViewClient = object : WebViewClient() {
+                        override fun onPageFinished(view: WebView?, url: String?) {
+                            reloadWaiter?.complete(Unit)
+                        }
+                    }
                     addJavascriptInterface(bridge, BRIDGE)
                     loadUrl(GdStudioApi.SITE)
                 }
@@ -103,50 +125,50 @@ class GdStudioPage @Inject constructor(
         webView = created.get()
     }
 
-    private fun ask(params: Map<String, String>): String {
+    private suspend fun ask(params: Map<String, String>): String {
         val id = requestIds.incrementAndGet()
-        val latch = CountDownLatch(1)
-        val result = AtomicReference("")
-        deliveryId = id
-        delivery = { answerId, value ->
-            if (answerId == id) {
-                result.set(value)
-                latch.countDown()
-            }
-        }
         val script = requestScript(id, params)
-        mainHandler.post {
-            val view = webView
-            if (view == null) {
-                delivery?.invoke(id, NOT_READY)
-                return@post
+        val result = withTimeoutOrNull(REQUEST_TIMEOUT_MS) {
+            suspendCancellableCoroutine<String> { cont ->
+                deliveryId = id
+                delivery = { answerId, value ->
+                    if (answerId == id && cont.isActive) {
+                        if (deliveryId == id) delivery = null
+                        cont.resume(value)
+                    }
+                }
+                cont.invokeOnCancellation {
+                    if (deliveryId == id) delivery = null
+                }
+                mainHandler.post {
+                    val view = webView
+                    if (view == null) {
+                        delivery?.invoke(id, NOT_READY)
+                        return@post
+                    }
+                    view.evaluateJavascript(script, null)
+                }
             }
-            view.evaluateJavascript(script, null)
-        }
-        if (!latch.await(REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS)) {
-            if (deliveryId == id) delivery = null
-            throw GdStudioException("网页查询超时")
         }
         if (deliveryId == id) delivery = null
-        return result.get()
+        return result ?: throw GdStudioException("网页查询超时")
     }
 
-    private fun eval(script: String, timeoutMs: Long): String? {
-        val latch = CountDownLatch(1)
-        val result = AtomicReference<String?>(null)
-        mainHandler.post {
-            val view = webView
-            if (view == null) {
-                latch.countDown()
-                return@post
-            }
-            view.evaluateJavascript(script) { value ->
-                result.set(decodeJs(value))
-                latch.countDown()
+    private suspend fun eval(script: String, timeoutMs: Long): String? {
+        return withTimeoutOrNull(timeoutMs) {
+            suspendCancellableCoroutine<String?> { cont ->
+                mainHandler.post {
+                    val view = webView
+                    if (view == null) {
+                        if (cont.isActive) cont.resume(null)
+                        return@post
+                    }
+                    view.evaluateJavascript(script) { value ->
+                        if (cont.isActive) cont.resume(decodeJs(value))
+                    }
+                }
             }
         }
-        if (!latch.await(timeoutMs, TimeUnit.MILLISECONDS)) return null
-        return result.get()
     }
 
     private fun interpret(body: String): String {

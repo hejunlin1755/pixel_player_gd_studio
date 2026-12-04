@@ -1078,8 +1078,13 @@ class LyricsRepositoryImpl @Inject constructor(
             )
 
             val file = File(lyricsDir, fileName)
+            val tempFile = File(lyricsDir, "$fileName.${System.nanoTime()}.tmp")
             val json = gson.toJson(lyricsData)
-            file.writeText(json)
+            tempFile.writeText(json)
+            if (!tempFile.renameTo(file)) {
+                tempFile.copyTo(file, overwrite = true)
+                tempFile.delete()
+            }
             Log.d(TAG, "Saved lyrics to JSON cache: ${file.absolutePath}")
         } catch (e: Exception) {
             Log.e(TAG, "Error saving lyrics to JSON cache: ${e.message}", e)
@@ -1293,8 +1298,12 @@ class LyricsRepositoryImpl @Inject constructor(
         val file = File(context.filesDir, "lyrics/$fileName")
         if (!file.exists()) return null
 
-        val json = file.readText()
-        return gson.fromJson(json, LyricsData::class.java)
+        return runCatching {
+            val json = file.readText()
+            gson.fromJson(json, LyricsData::class.java)
+        }.onFailure {
+            runCatching { file.delete() }
+        }.getOrNull()
     }
 
     // ========== Original methods (kept for backward compatibility) ==========
@@ -1709,10 +1718,15 @@ class LyricsRepositoryImpl @Inject constructor(
                 } ?: "temp_audio"
 
                 val tempFile = File.createTempFile("lyrics_", "_$fileName", context.cacheDir)
-                FileOutputStream(tempFile).use { output ->
-                    inputStream.copyTo(output)
+                try {
+                    FileOutputStream(tempFile).use { output ->
+                        inputStream.copyTo(output)
+                    }
+                    tempFile
+                } catch (e: Exception) {
+                    tempFile.delete()
+                    throw e
                 }
-                tempFile
             }
         } catch (e: Exception) {
             LogUtils.e(this, e, "Error creating temp file from URI")

@@ -10,8 +10,10 @@ import androidx.lifecycle.ProcessLifecycleOwner
 import com.theveloper.pixelplay.BuildConfig
 import com.theveloper.pixelplay.data.preferences.UserPreferencesRepository
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
@@ -38,16 +40,15 @@ class GithubReleaseChecker @Inject constructor(
 ) {
     private val _offer = MutableStateFlow<UpdateOffer?>(null)
     val offer = _offer.asStateFlow()
+    private val appScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var watching = false
-    private var scope: CoroutineScope? = null
 
-    fun watch(scope: CoroutineScope) {
+    fun watch() {
         if (watching || BuildConfig.BUILD_TYPE == "benchmark") return
         watching = true
-        this.scope = scope
         ProcessLifecycleOwner.get().lifecycle.addObserver(object : DefaultLifecycleObserver {
             override fun onStart(owner: LifecycleOwner) {
-                scope.launch { check() }
+                appScope.launch { check() }
             }
         })
     }
@@ -55,7 +56,7 @@ class GithubReleaseChecker @Inject constructor(
     fun dismiss(offer: UpdateOffer, dontAskAgain: Boolean) {
         _offer.value = null
         if (!dontAskAgain) return
-        scope?.launch(Dispatchers.IO) {
+        appScope.launch {
             userPreferences.setIgnoredUpdateVersionCode(offer.versionCode)
         }
     }
@@ -92,7 +93,13 @@ class GithubReleaseChecker @Inject constructor(
     }
 
     private suspend fun check() {
-        val found = runCatching { fetchOffer() }.getOrNull() ?: return
+        val found = try {
+            withContext(Dispatchers.IO) { fetchOffer() }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        } ?: return
         if (found.versionCode <= BuildConfig.VERSION_CODE) return
         if (found.versionCode == userPreferences.ignoredUpdateVersionCode()) return
         _offer.value = found

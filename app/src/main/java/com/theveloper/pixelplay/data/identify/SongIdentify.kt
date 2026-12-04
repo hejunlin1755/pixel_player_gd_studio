@@ -113,6 +113,9 @@ internal object PcmClip {
             recorder.startRecording()
             while (bus.generation.get() == token && android.os.SystemClock.elapsedRealtime() < deadline) {
                 val read = recorder.read(buffer, 0, buffer.size)
+                if (read < 0) {
+                    throw IllegalStateException("录音中断（$read）")
+                }
                 if (read > 0) {
                     val mono = if (channels == 1) buffer.copyOf(read) else downmix(buffer, read)
                     pcm.write(mono)

@@ -27,10 +27,12 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import dagger.hilt.android.qualifiers.ApplicationContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
@@ -275,23 +277,31 @@ class GdStudioLibrary @Inject constructor(
         val coverFile = cacheCover(directory, songId, ref.source, picIdOf(playable))
         val lyrics = runCatching { repository.lyrics(ref.source, ref.lyricId) }.getOrNull()
         val duration = readDuration(audioFile)
+        val existing = musicDao.getSongByIdOnce(songId)
         val cached = playable.copy(
+            title = playable.title.ifBlank { existing?.title.orEmpty() },
+            artist = playable.artist.ifBlank { existing?.artistName.orEmpty() },
+            artistId = playable.artistId.takeIf { it > 0L } ?: existing?.artistId ?: 0L,
+            album = playable.album.ifBlank { existing?.albumName.orEmpty() },
+            albumId = playable.albumId.takeIf { it > 0L } ?: existing?.albumId ?: 0L,
             path = audioFile.absolutePath,
-            albumArtUriString = coverFile?.let { Uri.fromFile(it).toString() } ?: playable.albumArtUriString,
-            lyrics = lyrics ?: playable.lyrics,
-            duration = duration,
+            albumArtUriString = coverFile?.let { Uri.fromFile(it).toString() }
+                ?: playable.albumArtUriString
+                ?: existing?.albumArtUriString,
+            lyrics = lyrics ?: playable.lyrics ?: existing?.lyrics,
+            duration = duration.takeIf { it > 0L } ?: existing?.duration ?: 0L,
             mimeType = mimeOf(audioFile)
         )
-        if (musicDao.getSongByIdOnce(songId) != null) {
+        if (existing != null) {
             saveSong(
                 song = cached,
                 audio = audioFile,
                 cover = coverFile,
                 lyrics = cached.lyrics,
-                duration = duration,
+                duration = cached.duration,
                 contentUri = cached.contentUriString,
-                parent = CLOUD_PARENT,
-                sourceType = SourceType.LOCAL
+                parent = existing.parentDirectoryPath.ifBlank { CLOUD_PARENT },
+                sourceType = existing.sourceType
             )
         }
         cached
@@ -303,6 +313,7 @@ class GdStudioLibrary @Inject constructor(
         val ref = GdStudioApi.parseTrackUri(playable.contentUriString) ?: return@withContext "这不是 GD 音乐台的歌"
         val songId = playable.id.toLong()
 
+        cacheLocks.getOrPut(songId) { Mutex() }.withLock {
         val stored = musicDao.getSongByIdOnce(songId)
         val publishedUri = stored?.contentUriString?.let { runCatching { Uri.parse(it) }.getOrNull() }
             ?.takeIf { it.scheme == "content" && canRead(it) }
@@ -332,42 +343,51 @@ class GdStudioLibrary @Inject constructor(
                 hadCover = cover != null
             )
         }
-        val privateCopy = musicDao.getSongByIdOnce(songId)?.filePath?.let(::File)
+        val privateCopy = stored?.filePath?.let(::File)
             ?.takeIf { it.isFile && it.length() > 0L && isLibraryFile(it.absolutePath) }
         val cachedAudio = privateCopy ?: findCachedAudio(songId, ref.br)
+        val temp = File(context.cacheDir, "gdstudio").apply { mkdirs() }
         val staged = if (cachedAudio != null) {
-            cachedAudio
+            val ext = cachedAudio.extension.ifBlank { "mp3" }
+            File(temp, "$songId-download-${System.nanoTime()}.$ext").also {
+                cachedAudio.copyTo(it, overwrite = true)
+            }
         } else {
             val streamUrl = repository.streamUrl(ref.source, ref.trackId, ref.br)
                 ?: throw GdStudioException("没有拿到音频地址")
-            val temp = File(context.cacheDir, "gdstudio").apply { mkdirs() }
-            File(temp, "$songId-download${extensionOf(streamUrl, ref.br)}").also { download(streamUrl, it) }
+            File(temp, "$songId-download-${System.nanoTime()}${extensionOf(streamUrl, ref.br)}").also {
+                download(streamUrl, it)
+            }
         }
-        prunePlayCache(File(context.cacheDir, "gdstudio"), staged)
-        val coverFile = fetchCover(songId, ref.source, picIdOf(playable), playable.albumArtUriString)
-        val lyrics = runCatching { repository.lyrics(ref.source, ref.lyricId) }.getOrNull()
-        val durableCover = keepCover(songId, coverFile)
-        writeTags(staged, playable.title, playable.artist, playable.album, lyrics, durableCover ?: coverFile)
-        val displayName = musicFileName(playable, staged.extension.ifBlank { "mp3" })
-        val knownDuration = readDuration(staged)
-        val published = publishToMusic(staged, displayName, playable, lyrics, durableCover ?: coverFile, knownDuration)
-        if (staged.absolutePath != published.file.absolutePath) staged.delete()
-        val lyricsSaved = publishLyrics(published.file, lyrics)
-        val coverSaved = publishCover(published.file, durableCover ?: coverFile)
+        try {
+            prunePlayCache(temp, staged)
+            val coverFile = fetchCover(songId, ref.source, picIdOf(playable), playable.albumArtUriString)
+            val lyrics = runCatching { repository.lyrics(ref.source, ref.lyricId) }.getOrNull()
+            val durableCover = keepCover(songId, coverFile)
+            writeTags(staged, playable.title, playable.artist, playable.album, lyrics, durableCover ?: coverFile)
+            val displayName = musicFileName(playable, staged.extension.ifBlank { "mp3" })
+            val knownDuration = readDuration(staged)
+            val published = publishToMusic(staged, displayName, playable, lyrics, durableCover ?: coverFile, knownDuration)
+            val lyricsSaved = publishLyrics(published.file, lyrics)
+            val coverSaved = publishCover(published.file, durableCover ?: coverFile)
 
-        val duration = readDuration(published.uri)
-        saveSong(
-            song = playable,
-            audio = published.file,
-            cover = durableCover ?: coverFile,
-            lyrics = lyrics,
-            duration = duration,
-            contentUri = published.uri.toString(),
-            parent = published.file.parent?.takeIf { it.contains("GD音乐台") }
-                ?: "/storage/emulated/0/Music/GD音乐台",
-            sourceType = SourceType.LOCAL
-        )
-        saveNote(lyricsSaved, coverSaved, !lyrics.isNullOrBlank(), coverFile != null)
+            val duration = readDuration(published.uri)
+            saveSong(
+                song = playable,
+                audio = published.file,
+                cover = durableCover ?: coverFile,
+                lyrics = lyrics,
+                duration = duration,
+                contentUri = published.uri.toString(),
+                parent = published.file.parent?.takeIf { it.contains("GD音乐台") }
+                    ?: "/storage/emulated/0/Music/GD音乐台",
+                sourceType = SourceType.LOCAL
+            )
+            saveNote(lyricsSaved, coverSaved, !lyrics.isNullOrBlank(), coverFile != null)
+        } finally {
+            staged.delete()
+        }
+        }
     }
 
     private data class PublishedSong(val uri: Uri, val file: File)
@@ -511,7 +531,7 @@ class GdStudioLibrary @Inject constructor(
         val audio = localAudioFile(song)
         val target = audio ?: writableAudio(song)
         val wroteFile = target?.let {
-            runCatching { writeTags(it, song.title, song.artist, song.album, null, kept, force = true) }.isSuccess
+            runCatching { writeTags(it, song.title, song.artist, song.album, null, kept, force = true) }.getOrDefault(false)
         } == true
         val wroteSibling = audio?.let { publishCover(it, kept) } == true
         musicDao.updateSongAlbumArt(songId, Uri.fromFile(kept).toString())
@@ -528,7 +548,7 @@ class GdStudioLibrary @Inject constructor(
         val audio = localAudioFile(song)
         val target = audio ?: writableAudio(song)
         val wroteFile = target?.let {
-            runCatching { writeTags(it, song.title, song.artist, song.album, text, null, force = true) }.isSuccess
+            runCatching { writeTags(it, song.title, song.artist, song.album, text, null, force = true) }.getOrDefault(false)
         } == true
         val wroteSibling = audio?.let { publishLyrics(it, text) } == true
         lyricsDao.insert(LyricsEntity(songId = songId, content = text, isSynced = text.contains("["), source = "gdstudio"))
@@ -541,7 +561,13 @@ class GdStudioLibrary @Inject constructor(
 
     private suspend fun lyricsWithRetry(track: Track): String? {
         repeat(3) {
-            val text = runCatching { repository.lyrics(track.source, track.lyricId) }.getOrNull()
+            val text = try {
+                repository.lyrics(track.source, track.lyricId)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                null
+            }
             if (!text.isNullOrBlank()) return text
         }
         return null
@@ -705,10 +731,13 @@ class GdStudioLibrary @Inject constructor(
                     partial.delete()
                 }
                 return@withContext
+            } catch (error: CancellationException) {
+                partial.delete()
+                throw error
             } catch (error: Exception) {
                 partial.delete()
                 last = error
-                if (attempt < 2) Thread.sleep(600L * (attempt + 1))
+                if (attempt < 2) delay(600L * (attempt + 1))
             }
         }
         throw last ?: GdStudioException("封面下载失败")
@@ -743,30 +772,43 @@ class GdStudioLibrary @Inject constructor(
     private fun publishLyrics(audio: File, lyrics: String?): Boolean {
         if (lyrics.isNullOrBlank()) return false
         val name = audio.nameWithoutExtension + ".lrc"
-        if (writeSibling(audio.parentFile, name, lyrics.toByteArray(Charsets.UTF_8))) return true
-        return insertBeside(
-            name,
-            "text/plain",
-            lyrics.toByteArray(Charsets.UTF_8),
-            MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        )
+        val saved = writeSibling(audio.parentFile, name, lyrics.toByteArray(Charsets.UTF_8)) ||
+            insertBeside(
+                audio.parentFile,
+                name,
+                "text/plain",
+                lyrics.toByteArray(Charsets.UTF_8),
+                MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            )
+        if (saved) SidecarMedia.invalidate(audio.absolutePath)
+        return saved
     }
 
     private fun publishCover(audio: File, cover: File?): Boolean {
         val jpeg = cover?.let { jpegBytes(it) } ?: return false
         val name = audio.nameWithoutExtension + ".jpg"
-        if (writeSibling(audio.parentFile, name, jpeg)) return true
-        return insertBeside(
-            name,
-            "image/jpeg",
-            jpeg,
-            MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        ) || insertBeside(
-            name,
-            "image/jpeg",
-            jpeg,
-            MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
-        )
+        val relative = relativeFolderOf(audio.parentFile)
+        val allowImagesCollection = relative != null && (
+            relative.startsWith("Pictures/", ignoreCase = true) ||
+                relative.startsWith("DCIM/", ignoreCase = true)
+            )
+        val saved = writeSibling(audio.parentFile, name, jpeg) ||
+            (allowImagesCollection && insertBeside(
+                audio.parentFile,
+                name,
+                "image/jpeg",
+                jpeg,
+                MediaStore.Images.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            )) ||
+            insertBeside(
+                audio.parentFile,
+                name,
+                "image/jpeg",
+                jpeg,
+                MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+            )
+        if (saved) SidecarMedia.invalidate(audio.absolutePath)
+        return saved
     }
 
     private fun writeSibling(parent: File?, name: String, bytes: ByteArray): Boolean {
@@ -778,12 +820,22 @@ class GdStudioLibrary @Inject constructor(
         }.getOrDefault(false)
     }
 
-    private fun insertBeside(name: String, mime: String, bytes: ByteArray, collection: Uri): Boolean {
+    private fun relativeFolderOf(parent: File?): String? {
+        val normalized = parent?.absolutePath?.replace('\\', '/')?.trimEnd('/') ?: return null
+        val roots = listOf("/storage/emulated/0/", "/storage/self/primary/", "/sdcard/")
+        val root = roots.firstOrNull { normalized.startsWith(it) } ?: return null
+        val rest = normalized.removePrefix(root).trim('/')
+        if (rest.isBlank()) return null
+        return "$rest/"
+    }
+
+    private fun insertBeside(parent: File?, name: String, mime: String, bytes: ByteArray, collection: Uri): Boolean {
+        val relative = relativeFolderOf(parent) ?: "$MUSIC_FOLDER/"
         val resolver = context.contentResolver
         val values = ContentValues().apply {
             put(MediaStore.MediaColumns.DISPLAY_NAME, name)
             put(MediaStore.MediaColumns.MIME_TYPE, mime)
-            put(MediaStore.MediaColumns.RELATIVE_PATH, "$MUSIC_FOLDER/")
+            put(MediaStore.MediaColumns.RELATIVE_PATH, relative)
             put(MediaStore.MediaColumns.IS_PENDING, 1)
         }
         val uri = runCatching { resolver.insert(collection, values) }.getOrNull() ?: return false
@@ -885,7 +937,7 @@ class GdStudioLibrary @Inject constructor(
             fill("ALBUMARTIST", artist)
             fill("ALBUM", album)
             fill("LYRICS", lyrics.orEmpty())
-            val saved = runCatching { TagLib.savePropertyMap(fd.dup().detachFd(), map) }.isSuccess
+            val saved = runCatching { TagLib.savePropertyMap(fd.dup().detachFd(), map) }.getOrDefault(false)
             val jpeg = cover?.let { jpegBytes(it) } ?: return@use saved
             val pictured = runCatching {
                 TagLib.savePictures(
@@ -899,7 +951,7 @@ class GdStudioLibrary @Inject constructor(
                         )
                     )
                 )
-            }.isSuccess
+            }.getOrDefault(false)
             saved || pictured
         }
     }
@@ -942,10 +994,12 @@ class GdStudioLibrary @Inject constructor(
         sourceType: Int
     ): Song {
         val songId = song.id.toLong()
-        val artistName = song.artist.ifBlank { "未知歌手" }
-        val albumName = song.album.ifBlank { "未知专辑" }
-        val artistId = song.artistId.takeIf { it > 0L } ?: stableId("artist:$artistName")
-        val albumId = song.albumId.takeIf { it > 0L } ?: stableId("album:$artistName:$albumName")
+        val existing = musicDao.getSongByIdOnce(songId)
+        val title = song.title.ifBlank { existing?.title.orEmpty() }
+        val artistName = song.artist.ifBlank { existing?.artistName.orEmpty() }.ifBlank { "未知歌手" }
+        val albumName = song.album.ifBlank { existing?.albumName.orEmpty() }.ifBlank { "未知专辑" }
+        val artistId = song.artistId.takeIf { it > 0L } ?: existing?.artistId?.takeIf { it > 0L } ?: stableId("artist:$artistName")
+        val albumId = song.albumId.takeIf { it > 0L } ?: existing?.albumId?.takeIf { it > 0L } ?: stableId("album:$artistName:$albumName")
         val now = System.currentTimeMillis()
         musicDao.insertArtists(
             listOf(ArtistEntity(id = artistId, name = artistName, trackCount = 1))
@@ -957,30 +1011,31 @@ class GdStudioLibrary @Inject constructor(
                     title = albumName,
                     artistName = artistName,
                     artistId = artistId,
-                    albumArtUriString = cover?.let { Uri.fromFile(it).toString() },
+                    albumArtUriString = cover?.let { Uri.fromFile(it).toString() } ?: existing?.albumArtUriString,
                     songCount = 1,
-                    dateAdded = now,
-                    year = 0
+                    dateAdded = existing?.dateAdded ?: now,
+                    year = existing?.year ?: 0
                 )
             )
         )
         val entity = SongEntity(
             id = songId,
-            title = song.title,
+            title = title,
             artistName = artistName,
             artistId = artistId,
             albumArtist = artistName,
             albumName = albumName,
             albumId = albumId,
             contentUriString = contentUri,
-            albumArtUriString = cover?.let { Uri.fromFile(it).toString() } ?: song.albumArtUriString,
-            duration = duration,
-            genre = null,
+            albumArtUriString = cover?.let { Uri.fromFile(it).toString() } ?: song.albumArtUriString ?: existing?.albumArtUriString,
+            duration = duration.takeIf { it > 0L } ?: existing?.duration ?: 0L,
+            genre = existing?.genre,
             filePath = audio?.absolutePath.orEmpty(),
             parentDirectoryPath = parent,
-            lyrics = lyrics,
-            dateAdded = now,
-            mimeType = audio?.let(::mimeOf),
+            isFavorite = existing?.isFavorite ?: false,
+            lyrics = lyrics ?: existing?.lyrics,
+            dateAdded = existing?.dateAdded ?: now,
+            mimeType = audio?.let(::mimeOf) ?: existing?.mimeType,
             sourceType = sourceType,
             artistsJson = """[{"id":$artistId,"name":${jsonString(artistName)},"primary":true}]"""
         )

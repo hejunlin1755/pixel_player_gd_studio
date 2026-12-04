@@ -27,6 +27,7 @@ import javax.inject.Inject
 class PlaybackCaptureService : android.app.Service() {
     @Inject lateinit var bus: SongIdentifyBus
 
+    private val stateLock = Any()
     private var projection: MediaProjection? = null
     private var projectionCallback: MediaProjection.Callback? = null
     private val runId = AtomicInteger(0)
@@ -46,8 +47,11 @@ class PlaybackCaptureService : android.app.Service() {
                 return START_NOT_STICKY
             }
             ACTION_STATUS -> {
-                notice = intent.getStringExtra(EXTRA_TEXT)?.ifBlank { null } ?: notice
-                startAsForeground(notice, foregroundType)
+                val updated = synchronized(stateLock) {
+                    notice = intent.getStringExtra(EXTRA_TEXT)?.ifBlank { null } ?: notice
+                    notice
+                }
+                updateNotification(updated)
                 return START_NOT_STICKY
             }
             ACTION_MIC -> holdAndRecord(intent, playback = false)
@@ -111,20 +115,23 @@ class PlaybackCaptureService : android.app.Service() {
         } catch (error: Exception) {
             throw IllegalStateException(error.message ?: "没有拿到录屏许可")
         } ?: throw IllegalStateException("没有拿到录屏许可")
-        projection = mediaProjection
-        val callback = object : MediaProjection.Callback() {
-            override fun onStop() {
-                bus.cancel()
+        synchronized(stateLock) {
+            projection = mediaProjection
+            val callback = object : MediaProjection.Callback() {
+                override fun onStop() {
+                    bus.cancel()
+                }
             }
+            projectionCallback = callback
+            mediaProjection.registerCallback(callback, Handler(Looper.getMainLooper()))
         }
-        projectionCallback = callback
-        mediaProjection.registerCallback(callback, Handler(Looper.getMainLooper()))
         return try {
             recordPlayback(mediaProjection, intent.getStringExtra(EXTRA_SESSION).orEmpty())
         } finally {
             runCatching { releaseProjection() }
+            val currentNotice = synchronized(stateLock) { notice }
             if (runId.get() == id) {
-                runCatching { startAsForeground(notice, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) }
+                runCatching { updateNotification(currentNotice) }
             }
         }
     }
@@ -179,8 +186,10 @@ class PlaybackCaptureService : android.app.Service() {
     }
 
     private fun startAsForeground(text: String, type: Int) {
-        foregroundType = type
-        notice = text
+        synchronized(stateLock) {
+            foregroundType = type
+            notice = text
+        }
         val manager = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(CHANNEL, "听歌识曲", NotificationManager.IMPORTANCE_DEFAULT).apply {
             setSound(null, null)
@@ -189,6 +198,13 @@ class PlaybackCaptureService : android.app.Service() {
         }
         manager.createNotificationChannel(channel)
         startForeground(NOTIFICATION_ID, buildNotification(text), type)
+    }
+
+    private fun updateNotification(text: String) {
+        runCatching {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.notify(NOTIFICATION_ID, buildNotification(text))
+        }
     }
 
     private fun buildNotification(text: String): Notification {
@@ -210,10 +226,14 @@ class PlaybackCaptureService : android.app.Service() {
     }
 
     private fun releaseProjection() {
-        val current = projection
-        val callback = projectionCallback
-        projection = null
-        projectionCallback = null
+        val current: MediaProjection?
+        val callback: MediaProjection.Callback?
+        synchronized(stateLock) {
+            current = projection
+            callback = projectionCallback
+            projection = null
+            projectionCallback = null
+        }
         if (current != null && callback != null) {
             runCatching { current.unregisterCallback(callback) }
         }

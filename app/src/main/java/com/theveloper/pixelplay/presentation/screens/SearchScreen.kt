@@ -1255,7 +1255,7 @@ fun SearchResultsList(
         SearchFilterType.PLAYLISTS
     )
 
-    val imePadding = WindowInsets.ime.getBottom(localDensity).dp
+    val imePadding = with(localDensity) { WindowInsets.ime.getBottom(this).toDp() }
     val systemBarPaddingBottom = WindowInsets.systemBars.asPaddingValues().calculateBottomPadding() + 94.dp
 
     LazyColumn(

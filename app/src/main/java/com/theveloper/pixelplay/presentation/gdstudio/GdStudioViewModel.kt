@@ -131,8 +131,13 @@ class GdStudioViewModel @Inject constructor(
     private fun loadCovers(tracks: List<Track>) {
         val job = viewModelScope.launch {
             tracks.filter { it.picId.isNotBlank() }.forEach { track ->
-                val cover = runCatching { repository.coverUrl(track.source, track.picId) }.getOrNull()
-                    ?: return@forEach
+                val cover = try {
+                    repository.coverUrl(track.source, track.picId)
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                } ?: return@forEach
                 _state.update { current ->
                     current.copy(
                         songs = current.songs.map { song ->

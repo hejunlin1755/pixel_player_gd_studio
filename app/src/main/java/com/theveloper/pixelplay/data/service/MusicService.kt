@@ -1388,6 +1388,9 @@ class MusicService : MediaLibraryService() {
                     Timber.tag(TAG).d("Cleared end-of-track timer after manual track change")
                 }
             }
+            mediaItem?.mediaId?.let { activeId ->
+                recoveredGdPlayback.removeAll { it != activeId }
+            }
             replayGainProcessor.apply(mediaSession?.player?.currentMediaItem)
             // Pre-fetch RG for the track after this one so it's cached when needed
             val player = engine.masterPlayer
@@ -1449,10 +1452,23 @@ class MusicService : MediaLibraryService() {
                     val scheme = fileUri?.scheme
                     if (fileUri != null && (scheme == "file" || scheme == "content") && currentMediaItem != null) {
                         val rebuilt = currentMediaItem.buildUpon().setUri(fileUri).build()
-                        withContext(Dispatchers.Main) {
-                            player.setMediaItem(rebuilt, position)
+                        val applied = withContext(Dispatchers.Main) {
+                            if (mediaSession?.player !== player || player.currentMediaItem?.mediaId != mediaId) {
+                                return@withContext false
+                            }
+                            val idx = player.currentMediaItemIndex
+                            if (idx != androidx.media3.common.C.INDEX_UNSET) {
+                                player.replaceMediaItem(idx, rebuilt)
+                                player.seekTo(idx, position)
+                            } else {
+                                player.setMediaItem(rebuilt, position)
+                            }
                             player.prepare()
                             player.play()
+                            true
+                        }
+                        if (!applied) {
+                            recoveredGdPlayback.remove(mediaId)
                         }
                         return@launch
                     }

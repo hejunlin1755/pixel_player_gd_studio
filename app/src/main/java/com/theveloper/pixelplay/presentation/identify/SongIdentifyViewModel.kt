@@ -58,8 +58,11 @@ class SongIdentifyViewModel @Inject constructor(
             try {
                 val file = withTimeoutOrNull(30_000) { deferred.await().getOrThrow() }
                     ?: throw IllegalStateException("没有录到声音")
-                match(file)
-                file.delete()
+                try {
+                    match(file)
+                } finally {
+                    file.delete()
+                }
             } catch (_: CancellationException) {
                 if (activeSession == session) _phase.value = IdentifyPhase.Ready
             } catch (error: Exception) {
@@ -83,8 +86,11 @@ class SongIdentifyViewModel @Inject constructor(
             try {
                 val file = withTimeoutOrNull(30_000) { deferred.await().getOrThrow() }
                     ?: throw IllegalStateException("没有录到设备里正在放的声音")
-                match(file)
-                file.delete()
+                try {
+                    match(file)
+                } finally {
+                    file.delete()
+                }
             } catch (_: CancellationException) {
                 if (activeSession == session) _phase.value = IdentifyPhase.Ready
             } catch (error: Exception) {
@@ -127,10 +133,12 @@ class SongIdentifyViewModel @Inject constructor(
 
     private suspend fun match(file: File) {
         _phase.value = IdentifyPhase.Matching
-        ContextCompat.startForegroundService(context, Intent(context, PlaybackCaptureService::class.java).apply {
-            action = PlaybackCaptureService.ACTION_STATUS
-            putExtra(PlaybackCaptureService.EXTRA_TEXT, "正在发给在线识别")
-        })
+        runCatching {
+            context.startService(Intent(context, PlaybackCaptureService::class.java).apply {
+                action = PlaybackCaptureService.ACTION_STATUS
+                putExtra(PlaybackCaptureService.EXTRA_TEXT, "正在发给在线识别")
+            })
+        }
         val song = api.recognize(file)
         if (song == null) {
             _phase.value = IdentifyPhase.Failed("没有认出这首歌，靠近一点或换屏幕声音再试")

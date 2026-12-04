@@ -2048,6 +2048,8 @@ class PlayerViewModel @Inject constructor(
             }
             return
         }
+        gdPlaybackResolveJob?.cancel()
+        gdPlaybackResolveJob = null
         playbackDispatchStateHolder.showAndPlaySong(
             song, contextSongs, queueName, isVoluntaryPlay, cancelPendingQueueBuild, playlistId, indexInQueue
         )
@@ -2217,7 +2219,7 @@ class PlayerViewModel @Inject constructor(
                 awaitPlayerCollapse()
             }
 
-            _artistNavigationRequests.emit(artistId)
+            _artistNavigationRequests.emit(resolvedId)
         }
     }
 
@@ -2232,6 +2234,8 @@ class PlayerViewModel @Inject constructor(
         }
     }
 
+    private var gdPlaybackResolveJob: Job? = null
+
     // rebuildPlayerQueue functionality moved to PlaybackStateHolder (simplified)
     fun playSongs(songsToPlay: List<Song>, startSong: Song, queueName: String = "None", playlistId: String? = null) {
         if (startSong.contentUriString.startsWith("gdstudio:")) {
@@ -2243,11 +2247,14 @@ class PlayerViewModel @Inject constructor(
             }
             return
         }
+        gdPlaybackResolveJob?.cancel()
+        gdPlaybackResolveJob = null
         playbackDispatchStateHolder.playSongs(songsToPlay, startSong, queueName, playlistId)
     }
 
     private fun playResolvedGdSong(song: Song, play: (Song) -> Unit) {
-        viewModelScope.launch {
+        gdPlaybackResolveJob?.cancel()
+        gdPlaybackResolveJob = viewModelScope.launch {
             val alreadyLocal = gdStudioLibrary.findPlayable(song) != null
             if (!alreadyLocal) _toastEvents.emit("正在缓存")
             val ready = try {

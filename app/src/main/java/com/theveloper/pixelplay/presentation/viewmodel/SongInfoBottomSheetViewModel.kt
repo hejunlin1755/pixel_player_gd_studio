@@ -59,47 +59,82 @@ class SongInfoBottomSheetViewModel @Inject constructor(
 
     sealed interface FillUi {
         data object Idle : FillUi
-        data object Searching : FillUi
-        data class NotFound(val part: GdStudioLibrary.FillPart) : FillUi
-        data class Choose(val part: GdStudioLibrary.FillPart, val options: List<ScoredTrack>) : FillUi
-        data class ConfirmOverwrite(val part: GdStudioLibrary.FillPart, val option: ScoredTrack) : FillUi
-        data object Applying : FillUi
+        data class Searching(val songId: String) : FillUi
+        data class NotFound(val songId: String, val part: GdStudioLibrary.FillPart) : FillUi
+        data class Choose(val songId: String, val part: GdStudioLibrary.FillPart, val options: List<ScoredTrack>) : FillUi
+        data class ConfirmOverwrite(val songId: String, val part: GdStudioLibrary.FillPart, val option: ScoredTrack) : FillUi
+        data class Applying(val songId: String) : FillUi
     }
 
     private val _fillUi = MutableStateFlow<FillUi>(FillUi.Idle)
     val fillUi: StateFlow<FillUi> = _fillUi.asStateFlow()
     private val _fillMessage = MutableSharedFlow<String>(extraBufferCapacity = 1)
     val fillMessage = _fillMessage.asSharedFlow()
+    private var fillJob: kotlinx.coroutines.Job? = null
+
+    fun resetFillForSong(songId: String) {
+        val current = _fillUi.value
+        val boundId = when (current) {
+            is FillUi.Idle -> return
+            is FillUi.Searching -> current.songId
+            is FillUi.NotFound -> current.songId
+            is FillUi.Choose -> current.songId
+            is FillUi.ConfirmOverwrite -> current.songId
+            is FillUi.Applying -> current.songId
+        }
+        if (boundId != songId) {
+            fillJob?.cancel()
+            fillJob = null
+            _fillUi.value = FillUi.Idle
+        }
+    }
 
     fun dismissFill() {
         if (_fillUi.value is FillUi.Applying) return
+        fillJob?.cancel()
+        fillJob = null
         _fillUi.value = FillUi.Idle
     }
 
     fun searchFill(song: Song, part: GdStudioLibrary.FillPart) {
         if (_fillUi.value !is FillUi.Idle) return
-        viewModelScope.launch {
-            _fillUi.value = FillUi.Searching
-            val options = runCatching { gdStudioMatcher.topMatches(song) }.getOrDefault(emptyList())
+        fillJob?.cancel()
+        fillJob = viewModelScope.launch {
+            _fillUi.value = FillUi.Searching(song.id)
+            val options = try {
+                gdStudioMatcher.topMatches(song)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                emptyList()
+            }
             val perfect = options.filter { it.score == 100 }
             when {
-                options.isEmpty() -> _fillUi.value = FillUi.NotFound(part)
+                options.isEmpty() -> _fillUi.value = FillUi.NotFound(song.id, part)
                 perfect.size == 1 -> useMatch(song, part, perfect.first())
-                else -> _fillUi.value = FillUi.Choose(part, options)
+                else -> _fillUi.value = FillUi.Choose(song.id, part, options)
             }
         }
     }
 
     fun applyFill(song: Song, option: ScoredTrack) {
-        val part = (_fillUi.value as? FillUi.Choose)?.part ?: return
-        viewModelScope.launch { useMatch(song, part, option) }
+        val pending = _fillUi.value as? FillUi.Choose ?: return
+        if (pending.songId != song.id) return
+        fillJob?.cancel()
+        fillJob = viewModelScope.launch { useMatch(song, pending.part, option) }
     }
 
     private suspend fun useMatch(song: Song, part: GdStudioLibrary.FillPart, option: ScoredTrack) {
-        _fillUi.value = FillUi.Applying
-        val exists = runCatching { gdStudioLibrary.hasStored(song, part) }.getOrDefault(false)
+        _fillUi.value = FillUi.Applying(song.id)
+        val exists = try {
+            gdStudioLibrary.hasStored(song, part)
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            false
+        }
         if (exists) {
-            _fillUi.value = FillUi.ConfirmOverwrite(part, option)
+            _fillUi.value = FillUi.ConfirmOverwrite(song.id, part, option)
         } else {
             commitFill(song, option, part)
         }
@@ -107,16 +142,20 @@ class SongInfoBottomSheetViewModel @Inject constructor(
 
     fun confirmOverwrite(song: Song) {
         val pending = _fillUi.value as? FillUi.ConfirmOverwrite ?: return
-        viewModelScope.launch {
-            _fillUi.value = FillUi.Applying
+        if (pending.songId != song.id) return
+        fillJob?.cancel()
+        fillJob = viewModelScope.launch {
+            _fillUi.value = FillUi.Applying(song.id)
             commitFill(song, pending.option, pending.part)
         }
     }
 
     private suspend fun commitFill(song: Song, option: ScoredTrack, part: GdStudioLibrary.FillPart) {
-        val message = runCatching {
+        val message = try {
             gdStudioLibrary.applyFill(song, option.track, part)
-        }.getOrElse { error ->
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
+        } catch (error: Exception) {
             error.message?.takeIf { it.isNotBlank() } ?: "补齐失败"
         }
         _fillUi.value = FillUi.Idle

@@ -390,8 +390,18 @@ object AlbumArtUtils {
         val file = getCachedAlbumArtFile(appContext, songId)
 
         val boundedBytes = boundArtworkForCache(bytes)
-        file.outputStream().use { outputStream ->
-            outputStream.write(boundedBytes)
+        val tempFile = File(file.parentFile, "${file.name}.${System.nanoTime()}.tmp")
+        try {
+            tempFile.outputStream().use { outputStream ->
+                outputStream.write(boundedBytes)
+            }
+            if (!tempFile.renameTo(file)) {
+                tempFile.copyTo(file, overwrite = true)
+                tempFile.delete()
+            }
+        } catch (e: Exception) {
+            tempFile.delete()
+            throw e
         }
         noArtMarkerFile(appContext, songId).delete()
 

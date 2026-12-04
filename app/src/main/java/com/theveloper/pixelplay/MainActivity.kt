@@ -241,7 +241,7 @@ class MainActivity : ComponentActivity() {
             }
         }
 
-        githubReleaseChecker.watch(lifecycleScope)
+        githubReleaseChecker.watch()
 
         setContent {
             val systemDarkTheme = isSystemInDarkTheme()

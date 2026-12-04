@@ -152,13 +152,25 @@ class SearchStateHolder @Inject constructor(
                                         _onlineFailure.value = null
                                         _searchStatus.value = SearchStatus.Ready
                                     }
-                                    val more = runCatching { gdStudioLibrary.searchOtherSources(normalizedQuery) }.getOrDefault(emptyList())
+                                    val more = try {
+                                        gdStudioLibrary.searchOtherSources(normalizedQuery)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        emptyList()
+                                    }
                                     val listed = (first + more).distinctBy { it.id }
                                     if (request.requestId == latestSearchRequestId.get() && more.isNotEmpty()) {
                                         rememberedOnlineSongs = listed
                                         _searchResults.value = mergeOnlineSongs(shownLocal.get(), listed)
                                     }
-                                    val covered = runCatching { gdStudioLibrary.withCovers(listed) }.getOrDefault(listed)
+                                    val covered = try {
+                                        gdStudioLibrary.withCovers(listed)
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        listed
+                                    }
                                     covered
                                 }
                             } else {
@@ -172,11 +184,7 @@ class SearchStateHolder @Inject constructor(
                             }
                             shownLocal.set(local)
                             if (request.requestId != latestSearchRequestId.get()) return@coroutineScope
-                            if (rememberedOnlineQuery != normalizedQuery) {
-                                _searchResults.value = mergeOnlineSongs(local, emptyList())
-                            } else {
-                                _searchResults.value = mergeOnlineSongs(local, rememberedOnlineSongs)
-                            }
+                            _searchResults.value = mergeOnlineSongs(local, keptOnlineSongs(normalizedQuery, currentFilter))
                             if (onlineDeferred == null) {
                                 _searchStatus.value = SearchStatus.Ready
                                 return@coroutineScope

@@ -189,6 +189,8 @@ constructor(
                                 musicDao.deleteSongsByIds(chunk.toList())
                                 musicDao.deleteCrossRefsBySongIds(chunk.toList())
                             }
+                            musicDao.deleteOrphanedAlbums()
+                            musicDao.deleteOrphanedArtists()
                         } else {
                             Timber.tag(TAG).d("No deleted songs found.")
                         }
@@ -363,7 +365,7 @@ constructor(
                         val totalToScan = mediaStoreSongIds.size
                         var totalScannedCount = 0
 
-                        mediaStoreSongIds.chunked(1000).forEach { idBatch ->
+                        mediaStoreSongIds.chunked(500).forEach { idBatch ->
                             val batchEntities = musicDao.getSongsByIdsListSimple(idBatch)
                             val batchSongs =
                                     batchEntities.map { entity ->
@@ -479,6 +481,8 @@ constructor(
                         )
                     }
                     Result.success(workDataOf(OUTPUT_TOTAL_SONGS to finalTotalSongs.toLong()))
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
                 } catch (e: Exception) {
                     Log.e(TAG, "Error during MediaStore synchronization", e)
                     AdvancedPerformanceDiagnostics.recordEventIfEnabled(
@@ -903,7 +907,7 @@ constructor(
                                 cursor.getLong(idCol)
                             ).toString()
                             val downloadedHere = data.contains("GD音乐台") || relative.contains("GD音乐台")
-                            if (downloadedHere &&
+                            if (!isRebuild && downloadedHere &&
                                 (musicDao.getSongByPath(data) != null ||
                                     musicDao.getSongIdByContentUri(mediaUri) != null)
                             ) {
@@ -1013,7 +1017,7 @@ constructor(
         val songs = mutableListOf<SongEntity>()
         for (batch in songsToProcess.chunked(200)) {
             val ids = batch.map { it.id }
-            val existingMap = if (isRebuild) emptyMap() else musicDao.getSongsByIdsListSimple(ids).associateBy { it.id }
+            val existingMap = if (isRebuild) emptyMap() else musicDao.getSongsByIdsFull(ids).associateBy { it.id }
             val batchResults = coroutineScope {
                 batch.map { raw ->
                     async {
@@ -1031,6 +1035,7 @@ constructor(
                                 // Preserve user-edited fields
                                 mediaStoreSong.copy(
                                     dateAdded = localSong.dateAdded,
+                                    isFavorite = localSong.isFavorite,
                                     lyrics = localSong.lyrics,
                                     title = if (localSong.title.isNotBlank() && localSong.title != mediaStoreSong.title) localSong.title else mediaStoreSong.title,
                                     artistName = choosePreferredArtistName(

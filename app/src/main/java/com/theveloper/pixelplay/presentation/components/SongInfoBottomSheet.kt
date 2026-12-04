@@ -62,6 +62,7 @@ import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -157,6 +158,14 @@ fun SongInfoBottomSheet(
     val fillUi by songInfoViewModel.fillUi.collectAsStateWithLifecycle()
     val fillBusy = fillUi is SongInfoBottomSheetViewModel.FillUi.Searching ||
         fillUi is SongInfoBottomSheetViewModel.FillUi.Applying
+    LaunchedEffect(song.id) {
+        songInfoViewModel.resetFillForSong(song.id)
+    }
+    DisposableEffect(song.id) {
+        onDispose {
+            songInfoViewModel.dismissFill()
+        }
+    }
     LaunchedEffect(songInfoViewModel) {
         songInfoViewModel.fillMessage.collect { message ->
             Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
@@ -847,8 +856,8 @@ fun SongInfoBottomSheet(
     }
 
     when (val ui = fillUi) {
-        SongInfoBottomSheetViewModel.FillUi.Searching,
-        SongInfoBottomSheetViewModel.FillUi.Applying -> {
+        is SongInfoBottomSheetViewModel.FillUi.Searching,
+        is SongInfoBottomSheetViewModel.FillUi.Applying -> {
             AlertDialog(
                 onDismissRequest = {},
                 confirmButton = {},

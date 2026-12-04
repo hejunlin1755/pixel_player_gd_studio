@@ -11,10 +11,26 @@ import java.io.File
  * MediaStore entries in the same folder.
  */
 object SidecarMedia {
+    private data class CachedIndex(
+        val entries: Map<String, Uri>,
+        val cachedAtMs: Long
+    )
+
+    private const val CACHE_TTL_MS = 15_000L
     private val imageExtensions = listOf("jpg", "jpeg", "png", "webp")
     private val roots = listOf("/storage/emulated/0/", "/storage/self/primary/", "/sdcard/")
-    private val indexes = HashMap<String, Map<String, Uri>>()
+    private val indexes = HashMap<String, CachedIndex>()
     private val lock = Any()
+
+    fun invalidate(audioPath: String? = null) {
+        synchronized(lock) {
+            if (audioPath == null) {
+                indexes.clear()
+            } else {
+                relativePath(audioPath)?.let { indexes.remove(it) } ?: indexes.clear()
+            }
+        }
+    }
 
     fun coverBytes(context: Context, audioPath: String, songId: Long): ByteArray? {
         return readFirst(context, audioPath, names(audioPath, songId, imageExtensions))
@@ -55,8 +71,12 @@ object SidecarMedia {
 
     private fun index(context: Context, audioPath: String): Map<String, Uri> {
         val relative = relativePath(audioPath) ?: return emptyMap()
+        val now = System.currentTimeMillis()
         synchronized(lock) {
-            indexes[relative]?.let { return it }
+            val cached = indexes[relative]
+            if (cached != null && now - cached.cachedAtMs < CACHE_TTL_MS) {
+                return cached.entries
+            }
         }
         val found = HashMap<String, Uri>()
         val collection = MediaStore.Files.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
@@ -66,7 +86,7 @@ object SidecarMedia {
         )
         val selection = "${MediaStore.Files.FileColumns.RELATIVE_PATH}=? OR ${MediaStore.Files.FileColumns.RELATIVE_PATH}=?"
         val args = arrayOf(relative, relative.removeSuffix("/"))
-        runCatching {
+        val queried = runCatching {
             context.contentResolver.query(collection, projection, selection, args, null)?.use { cursor ->
                 val idColumn = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns._ID)
                 val nameColumn = cursor.getColumnIndexOrThrow(MediaStore.Files.FileColumns.DISPLAY_NAME)
@@ -75,9 +95,11 @@ object SidecarMedia {
                     found[name] = ContentUris.withAppendedId(collection, cursor.getLong(idColumn))
                 }
             }
-        }
-        synchronized(lock) {
-            indexes[relative] = found
+        }.isSuccess
+        if (queried) {
+            synchronized(lock) {
+                indexes[relative] = CachedIndex(found, System.currentTimeMillis())
+            }
         }
         return found
     }

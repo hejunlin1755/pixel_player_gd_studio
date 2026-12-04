@@ -177,7 +177,11 @@ interface MusicDao {
             if (rowId == -1L) artistsToUpdate.add(artists[index])
         }
         if (artistsToUpdate.isNotEmpty()) {
-            val existingById = getArtistsByIds(artistsToUpdate.map { it.id }).associateBy { it.id }
+            val existingById = artistsToUpdate
+                .map { it.id }
+                .chunked(500)
+                .flatMap { getArtistsByIds(it) }
+                .associateBy { it.id }
             val mergedArtists = artistsToUpdate.map { incoming ->
                 val existing = existingById[incoming.id]
                 if (existing == null) {
@@ -427,6 +431,9 @@ interface MusicDao {
     @Query("SELECT " + SONG_LIST_PROJECTION + " FROM songs WHERE id IN (:songIds)")
     suspend fun getSongsByIdsListSimple(songIds: List<Long>): List<SongEntity>
 
+    @Query("SELECT * FROM songs WHERE id IN (:songIds)")
+    suspend fun getSongsByIdsFull(songIds: List<Long>): List<SongEntity>
+
     /**
      * Resolves the unified-table song id for a given content URI. Used when the
      * currently-playing song was loaded from a non-unified source (e.g. raw Telegram
@@ -499,6 +506,8 @@ interface MusicDao {
     @Query("""
         SELECT * FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
+        AND content_uri_string NOT LIKE 'gdstudio:%'
+        AND IFNULL(parent_directory_path, '') != '/Cloud/GD'
         AND (title LIKE '%' || :query || '%' OR artist_name LIKE '%' || :query || '%')
         ORDER BY title ASC
     """)
@@ -1023,6 +1032,8 @@ interface MusicDao {
     @Query("""
         SELECT * FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
+        AND content_uri_string NOT LIKE 'gdstudio:%'
+        AND IFNULL(parent_directory_path, '') != '/Cloud/GD'
         AND title LIKE '%' || :query || '%'
         ORDER BY title ASC
         LIMIT :limit
@@ -1040,6 +1051,8 @@ interface MusicDao {
     @Query("""
         SELECT * FROM songs
         WHERE (:applyDirectoryFilter = 0 OR id < 0 OR parent_directory_path IN (:allowedParentDirs))
+        AND content_uri_string NOT LIKE 'gdstudio:%'
+        AND IFNULL(parent_directory_path, '') != '/Cloud/GD'
         AND (title LIKE '%' || :query || '%' OR artist_name LIKE '%' || :query || '%')
         ORDER BY title ASC
         LIMIT :limit
@@ -1307,7 +1320,13 @@ interface MusicDao {
             albums.year AS year
         FROM albums
         WHERE albums.title LIKE '%' || :query || '%'
-        AND song_count >= :minTracks
+        AND (
+            SELECT COUNT(*)
+            FROM songs
+            WHERE songs.album_id = albums.id
+            AND songs.content_uri_string NOT LIKE 'gdstudio:%'
+            AND IFNULL(songs.parent_directory_path, '') != '/Cloud/GD'
+        ) >= :minTracks
         ORDER BY albums.title ASC
     """)
     fun searchAlbums(query: String, minTracks: Int = 1): Flow<List<AlbumEntity>>
